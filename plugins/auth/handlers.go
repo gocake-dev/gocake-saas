@@ -2,10 +2,15 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/gocake-dev/gocake/authentication"
 	"github.com/gocake-dev/gocake/cakehttp"
@@ -29,7 +34,7 @@ func (c *AuthController) Initialize() error {
 	if err != nil {
 		return err
 	}
-	comp.AllowUnauthenticated("register", "verify", "login", "logout", "forgotPassword", "resetPassword")
+	comp.AllowUnauthenticated("register", "verify", "login", "logout", "forgotPassword", "resetPassword", "oauthGitHub", "oauthGitHubCallback")
 	c.auth = comp
 	return nil
 }
@@ -181,8 +186,12 @@ func (c *AuthController) Verify(ctx context.Context) error {
 // Login handles GET /auth/login and POST /auth/login.
 func (c *AuthController) Login(ctx context.Context) error {
 	target := c.auth.LoginRedirect("/dashboard")
-	c.Set("loginAction", loginActionURL(c.auth.Service().LoginRedirect(c.Request())))
+	safeRedirect := c.auth.Service().LoginRedirect(c.Request())
+	c.Set("loginAction", loginActionURL(safeRedirect))
 	c.Set("email", NormalizeEmail(mapString(c.Request().ParsedBody(), "email")))
+	c.Set("githubEnabled", c.plugin.GitHubOAuthEnabled())
+	c.Set("githubOAuthURL", githubOAuthLoginURL(safeRedirect))
+	c.Set("oauthError", "")
 
 	if !c.Request().IsMethod(http.MethodPost) {
 		if c.auth.Identity() != nil {
@@ -301,7 +310,15 @@ func (c *AuthController) ResetPassword(ctx context.Context) error {
 		return nil
 	}
 
-	flows, err := c.plugin.flowService()
+	store, err := c.plugin.tokenStore()
+	if err != nil {
+		return err
+	}
+	var resetUserID string
+	if tok, verr := store.Verify(ctx, authentication.TokenPurposePasswordReset, token); verr == nil && tok != nil {
+		resetUserID = tok.UserID
+	}
+	flows, err := c.plugin.flowServiceWithTokenStore(store, "")
 	if err != nil {
 		return err
 	}
@@ -320,10 +337,20 @@ func (c *AuthController) ResetPassword(ctx context.Context) error {
 		}
 	}
 
+	if resetUserID != "" {
+		if derr := c.plugin.deleteUserIdentities(ctx, resetUserID); derr != nil {
+			c.plugin.logger.Error("auth: failed to unlink OAuth identities on password reset", "user_id", resetUserID, "error", derr)
+		}
+	}
+
 	if _, err := c.auth.Logout(); err != nil {
 		return err
 	}
-	c.plugin.emitAudit(ctx, "", "auth.password_reset_completed", "password_reset", nil)
+	auditObject := "password_reset"
+	if resetUserID != "" {
+		auditObject = "user:" + resetUserID
+	}
+	c.plugin.emitAudit(WithUserID(ctx, resetUserID), resetUserID, "auth.password_reset_completed", auditObject, nil)
 	c.Flash().Success("Your password has been reset. Please sign in.")
 	return c.Redirect("/auth/login")
 }
@@ -354,6 +381,218 @@ func (c *AuthController) ResendVerification(ctx context.Context) error {
 	return c.Redirect("/dashboard")
 }
 
+// OauthGitHub handles GET /auth/oauth/github to initiate GitHub OAuth2+PKCE login.
+func (c *AuthController) OauthGitHub(_ context.Context) error {
+	setNoStore(c.Response())
+	if err := c.Request().AllowMethod(http.MethodGet); err != nil {
+		return err
+	}
+	if !c.plugin.GitHubOAuthEnabled() {
+		return notFoundNoStoreError("GitHub OAuth2 is not configured.")
+	}
+	authURL, err := c.plugin.oauthClient.BeginAuth(c.Request(), c.Response(), githubProviderName)
+	if err != nil {
+		return err
+	}
+	return c.Redirect(authURL)
+}
+
+// OauthGitHubCallback handles GET /auth/oauth/github/callback to validate state,
+// exchange the PKCE code, link/create the local user, and rotate the session ID.
+func (c *AuthController) OauthGitHubCallback(ctx context.Context) error {
+	setNoStore(c.Response())
+	if err := c.Request().AllowMethod(http.MethodGet); err != nil {
+		return err
+	}
+	if !c.plugin.GitHubOAuthEnabled() {
+		return notFoundNoStoreError("GitHub OAuth2 is not configured.")
+	}
+	cbRes, err := c.plugin.oauthClient.HandleCallback(ctx, c.Request(), c.Response(), githubProviderName)
+	if err != nil {
+		status, msg := oauthErrorResponse(err)
+		c.plugin.logger.WarnContext(ctx, "auth: GitHub OAuth2 callback rejected", "status", status, "error", err)
+		c.plugin.emitAudit(ctx, "", "auth.oauth_failed", "provider:"+githubProviderName, map[string]any{
+			"provider": githubProviderName,
+			"status":   status,
+		})
+		return c.renderOAuthLoginError(ctx, status, msg)
+	}
+	if cbRes == nil || cbRes.Result == nil || !cbRes.IsValid() {
+		c.plugin.emitAudit(ctx, "", "auth.oauth_failed", "provider:"+githubProviderName, map[string]any{
+			"provider": githubProviderName,
+			"status":   http.StatusUnauthorized,
+		})
+		return c.renderOAuthLoginError(ctx, http.StatusUnauthorized, "GitHub sign-in could not be completed.")
+	}
+	user, ok := cbRes.Data().(*User)
+	if !ok || user == nil || strings.TrimSpace(user.ID) == "" {
+		return c.renderOAuthLoginError(ctx, http.StatusUnauthorized, "GitHub sign-in could not be completed.")
+	}
+	if err := c.auth.SetIdentity(user); err != nil {
+		return err
+	}
+	c.plugin.emitAudit(WithUserID(ctx, user.ID), user.ID, "auth.oauth_login", "user:"+user.ID, map[string]any{
+		"provider": githubProviderName,
+	})
+	c.Flash().Success("Signed in with GitHub.")
+	target := cbRes.Redirect
+	if target == "" {
+		target = "/dashboard"
+	}
+	return c.Redirect(target)
+}
+
+func (c *AuthController) renderOAuthLoginError(ctx context.Context, status int, msg string) error {
+	// Render the login template directly without touching c.Flash() so failed
+	// OAuth callbacks never mint an anonymous session cookie.
+	c.Set("loginAction", "/auth/login")
+	c.Set("email", "")
+	c.Set("githubEnabled", c.plugin.GitHubOAuthEnabled())
+	c.Set("githubOAuthURL", githubOAuthPath)
+	c.Set("oauthError", msg)
+	c.Response().SetStatus(status)
+	return c.Render(ctx, "login")
+}
+
+// Tokens handles GET /auth/tokens and POST /auth/tokens for managing personal API tokens.
+func (c *AuthController) Tokens(ctx context.Context) error {
+	setNoStore(c.Response())
+	user, ok := c.currentUser()
+	if !ok {
+		return authentication.ErrUnauthenticated
+	}
+
+	defaultDays := max(int(c.plugin.apiTokenTTL()/(24*time.Hour)), 1)
+	c.Set("errors", map[string]string{})
+	c.Set("tokenName", "")
+	c.Set("expiresInDays", strconv.Itoa(defaultDays))
+	c.Set("newToken", "")
+	c.Set("newTokenName", "")
+
+	if c.Request().IsMethod(http.MethodPost) {
+		body := c.Request().ParsedBody()
+		name := strings.TrimSpace(mapString(body, "name"))
+		c.Set("tokenName", name)
+
+		fieldErrs := map[string]string{}
+		if name == "" {
+			fieldErrs["name"] = "Enter a token name."
+		} else if utf8.RuneCountInString(name) > MaxAPITokenNameLength {
+			fieldErrs["name"] = fmt.Sprintf("Token name must be %d characters or fewer.", MaxAPITokenNameLength)
+		}
+
+		ttl := c.plugin.apiTokenTTL()
+		if rawDays := strings.TrimSpace(mapString(body, "expires_in_days")); rawDays != "" {
+			c.Set("expiresInDays", rawDays)
+			days, convErr := strconv.Atoi(rawDays)
+			if convErr != nil || days < 1 || days > MaxAPITokenTTLDays {
+				fieldErrs["expires_in_days"] = fmt.Sprintf("Expiration must be between 1 and %d days.", MaxAPITokenTTLDays)
+			} else {
+				ttl = time.Duration(days) * 24 * time.Hour
+			}
+		}
+
+		if len(fieldErrs) > 0 {
+			c.Set("errors", fieldErrs)
+			c.Flash().Error("Please fix the errors below and try again.")
+			c.Response().SetStatus(http.StatusUnprocessableEntity)
+		} else {
+			rawToken, tok, err := c.plugin.createAPIToken(ctx, user.ID, name, ttl)
+			if err != nil {
+				return err
+			}
+			c.plugin.emitAudit(WithUserID(ctx, user.ID), user.ID, "auth.api_token_created", fmt.Sprintf("api_token:%d", tok.ID), map[string]any{
+				"name": name,
+			})
+			c.Set("newToken", rawToken)
+			c.Set("newTokenName", name)
+			c.Set("tokenName", "")
+			c.Response().SetStatus(http.StatusCreated)
+		}
+	}
+
+	tokens, err := c.plugin.listActiveAPITokens(ctx, user.ID)
+	if err != nil {
+		return err
+	}
+	c.Set("tokens", tokens)
+	return nil
+}
+
+// RevokeToken handles POST /auth/tokens/{id}/revoke for the signed-in token owner.
+func (c *AuthController) RevokeToken(ctx context.Context, id string) error {
+	setNoStore(c.Response())
+	if err := c.Request().AllowMethod(http.MethodPost); err != nil {
+		return err
+	}
+	user, ok := c.currentUser()
+	if !ok {
+		return authentication.ErrUnauthenticated
+	}
+	tokenID, err := strconv.ParseInt(strings.TrimSpace(id), 10, 64)
+	if err != nil || tokenID <= 0 {
+		return notFoundNoStoreError("API token not found.")
+	}
+	revoked, err := c.plugin.revokeAPIToken(ctx, user.ID, tokenID)
+	if err != nil {
+		return err
+	}
+	if !revoked {
+		return notFoundNoStoreError("API token not found.")
+	}
+	c.plugin.emitAudit(WithUserID(ctx, user.ID), user.ID, "auth.api_token_revoked", fmt.Sprintf("api_token:%d", tokenID), nil)
+	c.Flash().Success("API token revoked.")
+	return c.Redirect("/auth/tokens")
+}
+
+// ApiMe handles GET /api/me using stateless Bearer token authentication only.
+func (c *AuthController) ApiMe(_ context.Context) error {
+	setNoStore(c.Response())
+	if err := c.Request().AllowMethod(http.MethodGet); err != nil {
+		return err
+	}
+	if _, ok := c.auth.Service().AuthenticationProvider().(*bearerJSONAuthenticator); !ok {
+		return c.writeUnauthorizedJSON()
+	}
+	user, ok := c.currentUser()
+	if !ok {
+		return c.writeUnauthorizedJSON()
+	}
+	payload := struct {
+		ID            string `json:"id"`
+		Email         string `json:"email"`
+		Name          string `json:"name"`
+		EmailVerified bool   `json:"email_verified"`
+	}{
+		ID:            user.ID,
+		Email:         user.Email,
+		Name:          user.Name,
+		EmailVerified: user.IsVerified(),
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	c.DisableAutoRender()
+	if err := c.Response().SetType("application/json"); err != nil {
+		return err
+	}
+	c.Response().SetBody(string(encoded))
+	return nil
+}
+
+func (c *AuthController) writeUnauthorizedJSON() error {
+	c.DisableAutoRender()
+	setNoStore(c.Response())
+	c.Response().SetStatus(http.StatusUnauthorized)
+	c.Response().Header().Set("WWW-Authenticate", `Bearer realm="api"`)
+	if err := c.Response().SetType("application/json"); err != nil {
+		return err
+	}
+	c.Response().SetBody(`{"error":"unauthorized","message":"Valid Bearer API token required."}`)
+	return nil
+}
+
 // Dashboard handles GET /dashboard for authenticated users.
 func (c *AuthController) Dashboard(_ context.Context) error {
 	user, ok := c.currentUser()
@@ -381,8 +620,21 @@ func loginActionURL(safeRedirect string) string {
 	return "/auth/login?redirect=" + url.QueryEscape(safeRedirect)
 }
 
+func githubOAuthLoginURL(safeRedirect string) string {
+	if safeRedirect == "" {
+		return githubOAuthPath
+	}
+	return githubOAuthPath + "?redirect=" + url.QueryEscape(safeRedirect)
+}
+
 func setNoStore(resp *cakehttp.Response) {
 	if resp != nil {
 		resp.Header().Set("Cache-Control", "no-store")
 	}
+}
+
+func notFoundNoStoreError(msg string) *cakehttp.HTTPError {
+	err := cakehttp.NewNotFoundError(msg)
+	err.Headers = http.Header{"Cache-Control": {"no-store"}}
+	return err
 }

@@ -120,6 +120,7 @@ func (p *testEchoPlugin) RegisterControllers(factory *controller.Factory) {
 
 func (p *testEchoPlugin) Routes(routes *routing.RouteBuilder) {
 	routes.Connect("/echo", map[string]string{"controller": "Echo", "action": "ping"}, routing.RouteOptions{})
+	routes.Connect("/api/ping", map[string]string{"controller": "Echo", "action": "ping"}, routing.RouteOptions{Methods: []string{"POST"}})
 	routes.Connect("/webhooks/test", map[string]string{"controller": "Echo", "action": "webhook"}, routing.RouteOptions{})
 	routes.Connect("/session-test", map[string]string{"controller": "Echo", "action": "sessionTest"}, routing.RouteOptions{})
 }
@@ -240,7 +241,7 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		if err := json.Unmarshal([]byte(inspectOut), &report); err != nil {
 			t.Fatalf("%s: invalid inspect JSON: %v\n%s", dialect, err, inspectOut)
 		}
-		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 7 || len(report.Migrations.Pending) != 0 {
+		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 8 || len(report.Migrations.Pending) != 0 {
 			t.Fatalf("%s: unexpected migration state: %+v", dialect, report.Migrations)
 		}
 
@@ -377,6 +378,27 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		traversalResp, _ := mustPost(t, client, srv.URL+"/webhooks/test/../echo", nil)
 		if traversalResp.StatusCode != http.StatusForbidden {
 			t.Fatalf("%s: traversal path should require CSRF (403), got %d", dialect, traversalResp.StatusCode)
+		}
+
+		// /api/* CSRF & CrossOriginProtection skip applies ONLY with Authorization: Bearer ... and no path traversal.
+		apiNoBearer, _ := mustPost(t, client, srv.URL+"/api/ping", map[string]string{
+			"Sec-Fetch-Site": "cross-site",
+		})
+		if apiNoBearer.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: POST /api/ping without Bearer token = %d, want 403", dialect, apiNoBearer.StatusCode)
+		}
+		apiBadBearer, apiBadBody := mustPost(t, client, srv.URL+"/api/ping", map[string]string{
+			"Authorization":  "Bearer invalid-token-123",
+			"Sec-Fetch-Site": "cross-site",
+		})
+		if apiBadBearer.StatusCode != http.StatusUnauthorized || !strings.Contains(apiBadBearer.Header.Get("Content-Type"), "application/json") {
+			t.Fatalf("%s: POST /api/ping with invalid Bearer = (%d, %q, %s), want 401 JSON", dialect, apiBadBearer.StatusCode, apiBadBearer.Header.Get("Content-Type"), apiBadBody)
+		}
+		apiTraversal, _ := mustPost(t, client, srv.URL+"/api/../echo", map[string]string{
+			"Authorization": "Bearer some-token-123",
+		})
+		if apiTraversal.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: POST /api/../echo traversal = %d, want 403", dialect, apiTraversal.StatusCode)
 		}
 
 		// 5. Jobs + Mailer + Realtime integration across DB dialects.
@@ -1046,6 +1068,10 @@ func TestApplicationAuthE2EMultiDB(t *testing.T) {
 		a := newTestApp(t,
 			app.WithAppName("Auth SaaS"),
 			app.WithMailerTransport(memMailer),
+			app.WithPlugins(newTestEchoPlugin(map[core.Hook]bool{
+				core.HookJobs:     false,
+				core.HookRealtime: false,
+			})),
 		)
 		if a.Auth() == nil {
 			t.Fatal("expected default auth plugin mounted")
@@ -1278,7 +1304,60 @@ func TestApplicationAuthE2EMultiDB(t *testing.T) {
 		if newLogin.StatusCode != http.StatusFound {
 			t.Fatalf("%s: new password login failed: %d", dialect, newLogin.StatusCode)
 		}
+
+		// Personal API token creation in app shell + Bearer auth + /api/me + POST /api/ping CSRF skip.
+		_, tokensHTML := mustGet(t, browserA, srv.URL+"/auth/tokens")
+		tokCreateResp, tokCreateBody := mustPostForm(t, browserA, srv.URL+"/auth/tokens", map[string]string{
+			"_csrfToken": extractInputCSRF(t, tokensHTML),
+			"name":       "App Shell Token",
+		})
+		if tokCreateResp.StatusCode != http.StatusCreated {
+			t.Fatalf("%s: POST /auth/tokens = %d body=%s", dialect, tokCreateResp.StatusCode, tokCreateBody)
+		}
+		rawAPITok := extractTokenSecret(t, tokCreateBody)
+
+		// Browser session cookie alone on /api/me MUST fail with 401 JSON.
+		cookieMeResp, cookieMeBody := mustGet(t, browserA, srv.URL+"/api/me")
+		if cookieMeResp.StatusCode != http.StatusUnauthorized || !strings.Contains(cookieMeResp.Header.Get("Content-Type"), "application/json") {
+			t.Fatalf("%s: GET /api/me with session cookie only = (%d, %q, %s), want 401 JSON", dialect, cookieMeResp.StatusCode, cookieMeResp.Header.Get("Content-Type"), cookieMeBody)
+		}
+
+		// Valid Bearer token works on GET /api/me and POST /api/ping without CSRF token or cookie.
+		apiClient := newClient()
+		meReq, err := http.NewRequest(http.MethodGet, srv.URL+"/api/me", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meReq.Header.Set("Authorization", "Bearer "+rawAPITok)
+		meResp, err := apiClient.Do(meReq)
+		if err != nil {
+			t.Fatalf("%s: GET /api/me bearer: %v", dialect, err)
+		}
+		meBytes, _ := io.ReadAll(meResp.Body)
+		_ = meResp.Body.Close()
+		if meResp.StatusCode != http.StatusOK || !strings.Contains(string(meBytes), `"email":"alice@example.com"`) {
+			t.Fatalf("%s: GET /api/me bearer = %d body=%s", dialect, meResp.StatusCode, string(meBytes))
+		}
+
+		postPingResp, postPingBody := mustPost(t, apiClient, srv.URL+"/api/ping", map[string]string{
+			"Authorization":  "Bearer " + rawAPITok,
+			"Sec-Fetch-Site": "cross-site",
+		})
+		if postPingResp.StatusCode != http.StatusOK || postPingBody != "pong" {
+			t.Fatalf("%s: POST /api/ping with valid Bearer = %d body=%q", dialect, postPingResp.StatusCode, postPingBody)
+		}
 	})
+}
+
+var appTokenSecretRe = regexp.MustCompile(`<code class="token-secret">([^<]+)</code>`)
+
+func extractTokenSecret(t *testing.T, body string) string {
+	t.Helper()
+	m := appTokenSecretRe.FindStringSubmatch(body)
+	if len(m) != 2 || strings.TrimSpace(m[1]) == "" {
+		t.Fatalf("missing token-secret in HTML:\n%s", body)
+	}
+	return html.UnescapeString(strings.TrimSpace(m[1]))
 }
 
 func extractInputCSRF(t *testing.T, body string) string {

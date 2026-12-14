@@ -14,7 +14,13 @@ const (
 	MigrationVersionTokens int64 = 20260202000000
 	// MigrationVersionUserSessions is the migration version for AuthCreateUserSessionsTable.
 	MigrationVersionUserSessions int64 = 20260203000000
+	// MigrationVersionUserIdentities is the migration version for AuthCreateUserIdentitiesTable.
+	MigrationVersionUserIdentities int64 = 20260204000000
 )
+
+// UserIdentitiesTable is the SQL table name storing linked external OAuth2
+// identities managed by authentication.SQLAccountLinker.
+const UserIdentitiesTable = "user_identities"
 
 // AuthCreateUsersTable creates the users table and its unique email index
 // across SQLite, PostgreSQL, and MySQL/MariaDB.
@@ -61,6 +67,25 @@ func (m *AuthCreateUserSessionsTable) Change(ctx context.Context) error {
 		Create(ctx)
 }
 
+// AuthCreateUserIdentitiesTable delegates to GoCake's
+// authentication.CreateUserIdentities to create the user_identities table with
+// a string user_id column matching users.id under the plugins/auth migration
+// version range.
+type AuthCreateUserIdentitiesTable struct {
+	authentication.CreateUserIdentities
+}
+
+// Change creates the user_identities table.
+func (m *AuthCreateUserIdentitiesTable) Change(ctx context.Context) error {
+	if m.TableName == "" {
+		m.TableName = UserIdentitiesTable
+	}
+	if m.UserIDType == "" {
+		m.UserIDType = migrations.TypeString
+	}
+	return m.CreateUserIdentities.Change(ctx)
+}
+
 // RegisterMigrations adds all plugins/auth migrations to src and returns src.
 func RegisterMigrations(src *migrations.Source) *migrations.Source {
 	if src == nil {
@@ -69,5 +94,6 @@ func RegisterMigrations(src *migrations.Source) *migrations.Source {
 	return src.
 		Add(MigrationVersionUsers, &AuthCreateUsersTable{}).
 		Add(MigrationVersionTokens, &AuthCreateTokensTable{}).
-		Add(MigrationVersionUserSessions, &AuthCreateUserSessionsTable{})
+		Add(MigrationVersionUserSessions, &AuthCreateUserSessionsTable{}).
+		Add(MigrationVersionUserIdentities, &AuthCreateUserIdentitiesTable{})
 }
