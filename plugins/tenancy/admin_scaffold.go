@@ -2,11 +2,13 @@ package tenancy
 
 import (
 	"context"
+	"net/http"
 	"strings"
 
 	"github.com/gocake-dev/gocake/cakehttp"
 	"github.com/gocake-dev/gocake/controller"
 	"github.com/gocake-dev/gocake/event"
+	"github.com/gocake-dev/gocake/routing"
 	"github.com/gocake-dev/gocake/scaffold"
 )
 
@@ -19,9 +21,16 @@ type AdminWorkspacesController struct {
 	authorize func(ctx context.Context) error
 }
 
-// BeforeFilter enforces super-admin authorization before loading records.
+// BeforeFilter enforces super-admin authorization and disallowed scaffold
+// actions before loading records.
 func (c *AdminWorkspacesController) BeforeFilter(ctx context.Context) error {
-	return c.enforceAuthorize(ctx, c)
+	if err := c.enforceAuthorize(ctx, c); err != nil {
+		return err
+	}
+	if p, ok := routing.RequestParams(c.Request()); ok && p != nil {
+		return adminWorkspaceActionError(p.Action)
+	}
+	return nil
 }
 
 // BeforeRender propagates csrfToken and cspNonce for scaffold HTML templates.
@@ -70,7 +79,6 @@ func (p *Plugin) NewAdminWorkspacesController(authorize func(ctx context.Context
 	s.IndexFields = []string{"id", "name", "slug", "created_at"}
 	s.ViewFields = []string{"id", "name", "slug", "created_at", "updated_at"}
 	s.FormFields = []string{"name", "slug"}
-	s.AddFields = []string{"name", "slug"}
 	s.EditFields = []string{"name", "slug"}
 
 	ctrl := &AdminWorkspacesController{
@@ -78,8 +86,11 @@ func (p *Plugin) NewAdminWorkspacesController(authorize func(ctx context.Context
 		plugin:    p,
 		authorize: authorize,
 	}
-	s.Authorize = func(ctx context.Context, c controller.Controller, _ string, _ *Workspace) error {
-		return ctrl.enforceAuthorize(ctx, c)
+	s.Authorize = func(ctx context.Context, c controller.Controller, action string, _ *Workspace) error {
+		if err := ctrl.enforceAuthorize(ctx, c); err != nil {
+			return err
+		}
+		return adminWorkspaceActionError(action)
 	}
 	s.BeforeMarshal = func(_ context.Context, _ controller.Controller, _ string, data map[string]any) error {
 		delete(data, "id")
@@ -92,4 +103,19 @@ func (p *Plugin) NewAdminWorkspacesController(authorize func(ctx context.Context
 		return nil
 	}
 	return ctrl
+}
+
+func adminWorkspaceActionError(action string) error {
+	var msg string
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "add":
+		msg = "creating workspaces via admin scaffold is disabled"
+	case "delete":
+		msg = "deleting workspaces via admin scaffold is disabled"
+	default:
+		return nil
+	}
+	err := cakehttp.NewForbiddenError(msg)
+	err.Headers = http.Header{"Cache-Control": {"no-store"}}
+	return err
 }

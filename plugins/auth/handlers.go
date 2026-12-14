@@ -473,6 +473,9 @@ func (c *AuthController) Tokens(ctx context.Context) error {
 	c.Set("newTokenName", "")
 
 	if c.Request().IsMethod(http.MethodPost) {
+		if isImpersonatingSession(c.Request()) {
+			return httpNoStoreError(http.StatusForbidden, "API tokens cannot be modified while impersonating another user.")
+		}
 		body := c.Request().ParsedBody()
 		name := strings.TrimSpace(mapString(body, "name"))
 		c.Set("tokenName", name)
@@ -531,6 +534,9 @@ func (c *AuthController) RevokeToken(ctx context.Context, id string) error {
 	user, ok := c.currentUser()
 	if !ok {
 		return authentication.ErrUnauthenticated
+	}
+	if isImpersonatingSession(c.Request()) {
+		return httpNoStoreError(http.StatusForbidden, "API tokens cannot be modified while impersonating another user.")
 	}
 	tokenID, err := strconv.ParseInt(strings.TrimSpace(id), 10, 64)
 	if err != nil || tokenID <= 0 {
@@ -630,14 +636,30 @@ func githubOAuthLoginURL(safeRedirect string) string {
 	return githubOAuthPath + "?redirect=" + url.QueryEscape(safeRedirect)
 }
 
+func isImpersonatingSession(req *cakehttp.ServerRequest) bool {
+	if req == nil || req.Session() == nil {
+		return false
+	}
+	raw := req.Session().Read("AuthImpersonate")
+	if raw == nil {
+		return false
+	}
+	s := strings.TrimSpace(fmt.Sprint(raw))
+	return s != "" && s != "<nil>"
+}
+
 func setNoStore(resp *cakehttp.Response) {
 	if resp != nil {
 		resp.Header().Set("Cache-Control", "no-store")
 	}
 }
 
-func notFoundNoStoreError(msg string) *cakehttp.HTTPError {
-	err := cakehttp.NewNotFoundError(msg)
+func httpNoStoreError(code int, msg string) *cakehttp.HTTPError {
+	err := cakehttp.NewHTTPError(code, msg)
 	err.Headers = http.Header{"Cache-Control": {"no-store"}}
 	return err
+}
+
+func notFoundNoStoreError(msg string) *cakehttp.HTTPError {
+	return httpNoStoreError(http.StatusNotFound, msg)
 }

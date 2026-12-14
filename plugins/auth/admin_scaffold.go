@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"net/http"
 	"strings"
 
 	"github.com/gocake-dev/gocake/cakehttp"
@@ -22,10 +23,13 @@ type AdminUsersController struct {
 // BeforeFilter enforces super-admin authorization and disallowed scaffold actions
 // before any record query executes.
 func (c *AdminUsersController) BeforeFilter(ctx context.Context) error {
-	if p, ok := routing.RequestParams(c.Request()); ok && strings.EqualFold(p.Action, "add") {
-		return cakehttp.NewForbiddenError("Creating users through the admin scaffold is disabled.")
+	if err := c.enforceAuthorize(ctx, c); err != nil {
+		return err
 	}
-	return c.enforceAuthorize(ctx, c)
+	if p, ok := routing.RequestParams(c.Request()); ok && p != nil {
+		return adminUserActionError(p.Action)
+	}
+	return nil
 }
 
 // BeforeRender propagates csrfToken and cspNonce for scaffold HTML templates.
@@ -80,10 +84,10 @@ func (p *Plugin) NewAdminUsersController(authorize func(ctx context.Context) err
 		authorize: authorize,
 	}
 	s.Authorize = func(ctx context.Context, c controller.Controller, action string, _ *User) error {
-		if action == "add" {
-			return cakehttp.NewForbiddenError("Creating users through the admin scaffold is disabled.")
+		if err := ctrl.enforceAuthorize(ctx, c); err != nil {
+			return err
 		}
-		return ctrl.enforceAuthorize(ctx, c)
+		return adminUserActionError(action)
 	}
 	s.BeforeMarshal = func(_ context.Context, _ controller.Controller, _ string, data map[string]any) error {
 		for _, blocked := range []string{"id", "email", "password_hash", "is_super_admin", "email_verified_at"} {
@@ -95,4 +99,19 @@ func (p *Plugin) NewAdminUsersController(authorize func(ctx context.Context) err
 		return nil
 	}
 	return ctrl
+}
+
+func adminUserActionError(action string) error {
+	var msg string
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "add":
+		msg = "Creating users through the admin scaffold is disabled."
+	case "delete":
+		msg = "deleting users via admin scaffold is disabled"
+	default:
+		return nil
+	}
+	err := cakehttp.NewForbiddenError(msg)
+	err.Headers = http.Header{"Cache-Control": {"no-store"}}
+	return err
 }

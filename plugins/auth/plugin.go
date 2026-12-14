@@ -461,9 +461,17 @@ func (p *Plugin) IsSuperAdmin(ctx context.Context, userID string) (bool, error) 
 }
 
 // SetSuperAdminByEmail grants or revokes super-admin privileges for the user
-// matching email.
+// matching email. When revoking privileges, all active direct and impersonating
+// sessions for that user are immediately invalidated.
 func (p *Plugin) SetSuperAdminByEmail(ctx context.Context, email string, grant bool) error {
-	return p.users.SetSuperAdminByEmail(ctx, email, grant)
+	uid, err := p.users.setSuperAdminByEmail(ctx, email, grant)
+	if err != nil {
+		return err
+	}
+	if !grant && p.sessions != nil && uid != "" {
+		return p.sessions.InvalidateUserSessions(ctx, uid)
+	}
+	return nil
 }
 
 func (p *Plugin) conn() (*database.Connection, error) {

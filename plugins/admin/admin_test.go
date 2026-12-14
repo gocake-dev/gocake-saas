@@ -104,6 +104,7 @@ func TestAdminPrefixGateAndTraversal(t *testing.T) {
 	superAdmins := map[string]bool{"alice": true}
 	var impersonator string
 	var forceLookupErr error
+	destroyedSessions := 0
 
 	plug := admin.New(admin.Config{
 		Logger: slog.New(slog.DiscardHandler),
@@ -133,6 +134,11 @@ func TestAdminPrefixGateAndTraversal(t *testing.T) {
 		},
 		ImpersonatorID: func(_ *cakehttp.ServerRequest) (string, bool) {
 			return impersonator, impersonator != ""
+		},
+		DestroySession: func(_ *cakehttp.ServerRequest) error {
+			destroyedSessions++
+			impersonator = ""
+			return nil
 		},
 	})
 
@@ -213,11 +219,47 @@ func TestAdminPrefixGateAndTraversal(t *testing.T) {
 		t.Fatalf("impersonating POST /admin/stop-impersonating failed: resp=%v err=%v", resp, err)
 	}
 
-	// If impersonator lost super-admin status, POST /admin/stop-impersonating fails closed (403).
+	// If impersonator lost super-admin status, EVERY path (not just /admin/*) immediately
+	// destroys the session and returns 302 -> /auth/login (or 403 for JSON/API requests).
 	superAdmins["alice"] = false
-	if _, err := mw.Process(makeReq(http.MethodPost, "/admin/stop-impersonating", "bob"), downstream); cakehttp.ErrorStatus(err) != http.StatusForbidden {
-		t.Fatalf("revoked impersonator POST /admin/stop-impersonating = %v, want 403", err)
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/dashboard"},
+		{http.MethodGet, "/w/bob-ws"},
+		{http.MethodPost, "/admin/stop-impersonating"},
+	} {
+		impersonator = "alice"
+		beforeDestroy := destroyedSessions
+		_, err := mw.Process(makeReq(tc.method, tc.target, "bob"), downstream)
+		var redir *routing.RedirectError
+		if !errors.As(err, &redir) || redir.Status != http.StatusFound || redir.Location != "/auth/login" || redir.Headers.Get("Cache-Control") != "no-store" {
+			t.Fatalf("revoked impersonator %s %s = (%v), want 302 /auth/login RedirectError", tc.method, tc.target, err)
+		}
+		if destroyedSessions != beforeDestroy+1 || impersonator != "" {
+			t.Fatalf("expected DestroySession called for revoked impersonator on %s %s", tc.method, tc.target)
+		}
 	}
+
+	// JSON/API requests with revoked impersonator destroy the session and return 403 Forbidden.
+	impersonator = "alice"
+	beforeDestroy := destroyedSessions
+	if _, err := mw.Process(makeReq(http.MethodGet, "/api/me", "bob"), downstream); cakehttp.ErrorStatus(err) != http.StatusForbidden {
+		t.Fatalf("revoked impersonator GET /api/me = %v, want 403", err)
+	}
+	if destroyedSessions != beforeDestroy+1 {
+		t.Fatal("expected DestroySession called on /api/me")
+	}
+
+	impersonator = "alice"
+	jsonDashHTTP := httptest.NewRequest(http.MethodGet, "http://example.test/dashboard", nil)
+	jsonDashHTTP.Header.Set("Accept", "application/json")
+	jsonDashReq := cakehttp.NewServerRequest(jsonDashHTTP).WithAttribute("uid", "bob")
+	if _, err := mw.Process(jsonDashReq, downstream); cakehttp.ErrorStatus(err) != http.StatusForbidden {
+		t.Fatalf("revoked impersonator JSON GET /dashboard = %v, want 403", err)
+	}
+
 	superAdmins["alice"] = true
 	impersonator = ""
 
@@ -655,5 +697,35 @@ func TestAdminImpersonationGuards(t *testing.T) {
 	}
 	if len(audits) != 2 || audits[0] != "admin.impersonate_started:alice:user:bob" || audits[1] != "admin.impersonate_stopped:alice:user:bob" {
 		t.Fatalf("unexpected impersonation audits: %+v", audits)
+	}
+
+	// All-paths middleware destroys real cakehttp.Session when impersonator loses super-admin status.
+	routing.NewRouteBuilder(routes, "/", nil).Connect("/dashboard", map[string]string{"controller": "Dash", "action": "index"}, routing.RouteOptions{Methods: []string{"GET"}})
+	store := cakehttp.NewMemorySessionHandler()
+	if err := store.Write(context.Background(), "imp-real-sess", []byte(`{"Auth":"bob","AuthImpersonate":"alice","Config":{"identified":true}}`), cakehttp.SessionWrite{}); err != nil {
+		t.Fatal(err)
+	}
+	sessCfg := cakehttp.SessionConfig{Handler: store}
+	sess := cakehttp.NewSession(context.Background(), sessCfg, "imp-real-sess")
+	if err := sess.Start(); err != nil {
+		t.Fatal(err)
+	}
+	currentUID = "bob"
+	impersonator = "alice"
+	superAdmins["alice"] = false
+	nonAdminReq := cakehttp.NewServerRequest(httptest.NewRequest(http.MethodGet, "http://example.test/dashboard", nil)).
+		WithSession(sess)
+	revResp, err := q.Run(nonAdminReq, cakehttp.HandlerFunc(func(_ *cakehttp.ServerRequest) (*cakehttp.Response, error) {
+		t.Fatal("downstream handler must not execute for revoked impersonator")
+		return nil, nil
+	}))
+	if err != nil || revResp.StatusCode() != http.StatusFound || revResp.Header().Get("Location") != "/auth/login" || revResp.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("revoked impersonator /dashboard = (%v, %v), want 302 /auth/login", revResp, err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := store.Read(context.Background(), "imp-real-sess"); err != nil || found {
+		t.Fatalf("expected session deleted from store after revoked impersonation check, found=%v err=%v", found, err)
 	}
 }

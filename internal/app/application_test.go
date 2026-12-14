@@ -253,7 +253,7 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		if err := json.Unmarshal([]byte(inspectOut), &report); err != nil {
 			t.Fatalf("%s: invalid inspect JSON: %v\n%s", dialect, err, inspectOut)
 		}
-		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 14 || len(report.Migrations.Pending) != 0 {
+		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 15 || len(report.Migrations.Pending) != 0 {
 			t.Fatalf("%s: unexpected migration state: %+v", dialect, report.Migrations)
 		}
 
@@ -2637,14 +2637,18 @@ func TestApplicationAdminE2EMultiDB(t *testing.T) {
 		}
 
 		aliceClient, alice := registerVerifyLogin("Alice Admin", "alice-adm@example.com")
-		_, bob := registerVerifyLogin("Bob Regular", "bob-adm@example.com")
-		_, charlie := registerVerifyLogin("Charlie Root", "charlie-adm@example.com")
+		bobClient, bob := registerVerifyLogin("Bob Regular", "bob-adm@example.com")
+		charlieClient, charlie := registerVerifyLogin("Charlie Root", "charlie-adm@example.com")
 		memMailer.Reset()
 
-		// Seed workspace and billing subscription for Admin/Workspaces & Admin/Subscriptions scaffolds.
+		// Seed workspaces and billing subscription for Admin/Workspaces, Admin/Subscriptions, and impersonation checks.
 		ws, _, err := a.Tenancy().Store().CreateWorkspace(ctx, alice.ID, "Admin Seed Org", "admin-seed-org")
 		if err != nil {
 			t.Fatalf("%s: CreateWorkspace: %v", dialect, err)
+		}
+		bobWS, _, err := a.Tenancy().Store().CreateWorkspace(ctx, bob.ID, "Bob Workspace", "bob-ws")
+		if err != nil {
+			t.Fatalf("%s: CreateWorkspace bob: %v", dialect, err)
 		}
 		seededSub := &billing.Subscription{
 			WorkspaceID:            ws.ID,
@@ -2784,12 +2788,23 @@ func TestApplicationAdminE2EMultiDB(t *testing.T) {
 			t.Fatalf("%s: mass-assignment defense failed! bob=%+v origHash=%q", dialect, reloadedBob, origHash)
 		}
 
-		// Disallowed scaffold actions: users/add and subscriptions/edit return 403.
+		// Disallowed scaffold actions: users/add, users/delete, workspaces/add, workspaces/delete, and subscriptions/edit return 403.
 		if r, _ := mustGet(t, aliceClient, srv.URL+"/admin/users/add"); r.StatusCode != http.StatusForbidden {
 			t.Fatalf("%s: GET /admin/users/add = %d, want 403", dialect, r.StatusCode)
 		}
+		// (M2) Destructive delete on AdminUsersController is disabled and leaves user untouched.
+		_, admUsersHTML := mustGet(t, aliceClient, srv.URL+"/admin/users")
+		userDelResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/users/delete/"+bob.ID, map[string]string{
+			"_csrfToken": extractInputCSRF(t, admUsersHTML),
+		})
+		if userDelResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: POST /admin/users/delete = %d, want 403", dialect, userDelResp.StatusCode)
+		}
+		if stillBob, fErr := a.Auth().UserStore().FindByID(ctx, bob.ID); fErr != nil || stillBob == nil {
+			t.Fatalf("%s: Bob deleted or missing after 403 delete: (%+v, %v)", dialect, stillBob, fErr)
+		}
 
-		// Workspaces scaffold edit succeeds.
+		// Workspaces scaffold edit succeeds; add & destructive delete are disabled (M3).
 		_, wsEditHTML := mustGet(t, aliceClient, srv.URL+"/admin/workspaces/edit/"+ws.ID)
 		wsEditResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/workspaces/edit/"+ws.ID, map[string]string{
 			"_csrfToken": extractInputCSRF(t, wsEditHTML),
@@ -2798,6 +2813,25 @@ func TestApplicationAdminE2EMultiDB(t *testing.T) {
 		})
 		if wsEditResp.StatusCode != http.StatusFound {
 			t.Fatalf("%s: POST /admin/workspaces/edit = %d", dialect, wsEditResp.StatusCode)
+		}
+		if r, _ := mustGet(t, aliceClient, srv.URL+"/admin/workspaces/add"); r.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: GET /admin/workspaces/add = %d, want 403", dialect, r.StatusCode)
+		}
+		_, admWSHTML := mustGet(t, aliceClient, srv.URL+"/admin/workspaces")
+		wsDelResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/workspaces/delete/"+ws.ID, map[string]string{
+			"_csrfToken": extractInputCSRF(t, admWSHTML),
+		})
+		if wsDelResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: POST /admin/workspaces/delete = %d, want 403", dialect, wsDelResp.StatusCode)
+		}
+		if stillWS, fErr := a.Tenancy().Store().FindWorkspaceByID(ctx, ws.ID); fErr != nil || stillWS == nil {
+			t.Fatalf("%s: workspace missing after 403 delete: (%+v, %v)", dialect, stillWS, fErr)
+		}
+		if stillMems, mErr := a.Tenancy().Store().ListMemberships(ctx, ws.ID); mErr != nil || len(stillMems) == 0 {
+			t.Fatalf("%s: workspace memberships missing after 403 delete: (%+v, %v)", dialect, stillMems, mErr)
+		}
+		if stillSub, sErr := a.Billing().Store().FindSubscription(ctx, ws.ID); sErr != nil || stillSub == nil || stillSub.ID != seededSub.ID {
+			t.Fatalf("%s: workspace subscription missing after 403 delete: (%+v, %v)", dialect, stillSub, sErr)
 		}
 
 		// Subscriptions scaffold displays seeded subscription and stays read-only (view=200, edit=403).
@@ -2897,6 +2931,38 @@ func TestApplicationAdminE2EMultiDB(t *testing.T) {
 			t.Fatalf("%s: impersonate self Alice = %d, want 403", dialect, impSelfResp.StatusCode)
 		}
 
+		// Create one pre-existing API token for Bob so we can verify M1 blocks both creation and revocation.
+		_, bobTokHTML := mustGet(t, bobClient, srv.URL+"/auth/tokens")
+		bobTokCreateResp, bobTokCreateBody := mustPostForm(t, bobClient, srv.URL+"/auth/tokens", map[string]string{
+			"_csrfToken": extractInputCSRF(t, bobTokHTML),
+			"name":       "Bob Existing Token",
+		})
+		if bobTokCreateResp.StatusCode != http.StatusCreated {
+			t.Fatalf("%s: Bob create token = %d body=%s", dialect, bobTokCreateResp.StatusCode, bobTokCreateBody)
+		}
+		bobExistingTok := extractTokenSecret(t, bobTokCreateBody)
+		countBobAPITokens := func() int {
+			var cnt int
+			r, qErr := conn.Query(ctx, "SELECT COUNT(*) FROM gocake_auth_tokens WHERE user_id = ? AND purpose = ?", bob.ID, "api_token")
+			if qErr != nil {
+				t.Fatal(qErr)
+			}
+			defer func() { _ = r.Close() }()
+			if r.Next() {
+				_ = r.Scan(&cnt)
+			}
+			return cnt
+		}
+		var bobExistingTokID int64
+		tokIDRows, err := conn.Query(ctx, "SELECT id FROM gocake_auth_tokens WHERE user_id = ? AND purpose = ? ORDER BY id DESC", bob.ID, "api_token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tokIDRows.Next() {
+			_ = tokIDRows.Scan(&bobExistingTokID)
+		}
+		_ = tokIDRows.Close()
+
 		// Impersonate Bob -> redirects to /dashboard + rotates session cookie + shows banner.
 		impBobResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/impersonate", map[string]string{
 			"_csrfToken": admCSRF,
@@ -2922,6 +2988,36 @@ func TestApplicationAdminE2EMultiDB(t *testing.T) {
 			t.Fatalf("%s: impersonating GET /admin/users = %d, want 403", dialect, r.StatusCode)
 		}
 
+		// (M1) While impersonating Bob: POST /auth/tokens and POST /auth/tokens/{id}/revoke return 403 and modify 0 tokens.
+		_, impTokensHTML := mustGet(t, aliceClient, srv.URL+"/auth/tokens")
+		impTokCSRF := extractInputCSRF(t, impTokensHTML)
+		impMintResp, impMintBody := mustPostForm(t, aliceClient, srv.URL+"/auth/tokens", map[string]string{
+			"_csrfToken": impTokCSRF,
+			"name":       "Impersonated Backdoor",
+		})
+		if impMintResp.StatusCode != http.StatusForbidden || !strings.Contains(impMintBody, "API tokens cannot be modified while impersonating another user.") {
+			t.Fatalf("%s: impersonating POST /auth/tokens = (%d, %q), want 403", dialect, impMintResp.StatusCode, impMintBody)
+		}
+		if cnt := countBobAPITokens(); cnt != 1 {
+			t.Fatalf("%s: impersonating POST /auth/tokens created token! count=%d", dialect, cnt)
+		}
+		impRevokeTokResp, _ := mustPostForm(t, aliceClient, fmt.Sprintf("%s/auth/tokens/%d/revoke", srv.URL, bobExistingTokID), map[string]string{
+			"_csrfToken": impTokCSRF,
+		})
+		if impRevokeTokResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: impersonating POST /auth/tokens/%d/revoke = %d, want 403", dialect, bobExistingTokID, impRevokeTokResp.StatusCode)
+		}
+		checkBobTokReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/me", nil)
+		checkBobTokReq.Header.Set("Authorization", "Bearer "+bobExistingTok)
+		checkBobTokResp, err := newClient().Do(checkBobTokReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = checkBobTokResp.Body.Close()
+		if checkBobTokResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: Bob's pre-existing token affected by impersonating revoke attempt: %d", dialect, checkBobTokResp.StatusCode)
+		}
+
 		// Stop impersonating -> rotates cookie again -> returns to /admin -> /admin/users is 200 OK again!
 		stopResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/stop-impersonating", map[string]string{
 			"_csrfToken": extractInputCSRF(t, bobDashHTML),
@@ -2937,8 +3033,9 @@ func TestApplicationAdminE2EMultiDB(t *testing.T) {
 			t.Fatalf("%s: restored Alice GET /admin/users = %d, want 200", dialect, r.StatusCode)
 		}
 
-		// Revoke guard: if Alice's super-admin is revoked while impersonating Bob,
-		// POST /admin/stop-impersonating fails closed with 403 Forbidden.
+		// (H2 CLI Revoke): Alice impersonates Bob -> `cake admin revoke-super-admin` runs ->
+		// impersonating session is immediately killed (302 -> /auth/login on /dashboard, /w/bob-ws,
+		// /auth/tokens, /admin/stop-impersonating, /admin), cannot mint tokens, cannot stay logged in as Bob.
 		_, admIdxHTML2 := mustGet(t, aliceClient, srv.URL+"/admin")
 		impBobResp2, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/impersonate", map[string]string{
 			"_csrfToken": extractInputCSRF(t, admIdxHTML2),
@@ -2948,15 +3045,119 @@ func TestApplicationAdminE2EMultiDB(t *testing.T) {
 			t.Fatalf("%s: second impersonate Bob = %d", dialect, impBobResp2.StatusCode)
 		}
 		_, bobDashHTML2 := mustGet(t, aliceClient, srv.URL+"/dashboard")
+		bobDashCSRF2 := extractInputCSRF(t, bobDashHTML2)
 		runAdminCLI("admin", "revoke-super-admin", alice.Email)
-		stopRevokedResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/stop-impersonating", map[string]string{
-			"_csrfToken": extractInputCSRF(t, bobDashHTML2),
-		})
-		if stopRevokedResp.StatusCode != http.StatusForbidden {
-			t.Fatalf("%s: revoked impersonator POST /admin/stop-impersonating = %d, want 403", dialect, stopRevokedResp.StatusCode)
+
+		for _, path := range []string{"/dashboard", "/w/" + bobWS.Slug, "/admin"} {
+			r, _ := mustGet(t, aliceClient, srv.URL+path)
+			if r.StatusCode != http.StatusFound || !strings.HasPrefix(r.Header.Get("Location"), base+"/auth/login") {
+				t.Fatalf("%s: revoked impersonator GET %s = (%d, %q), want 302 -> /auth/login", dialect, path, r.StatusCode, r.Header.Get("Location"))
+			}
 		}
-		if r, _ := mustGet(t, aliceClient, srv.URL+"/admin"); r.StatusCode != http.StatusForbidden {
-			t.Fatalf("%s: revoked Alice GET /admin = %d, want 403", dialect, r.StatusCode)
+		tokAfterRevokeResp, _ := mustPostForm(t, aliceClient, srv.URL+"/auth/tokens", map[string]string{
+			"_csrfToken": bobDashCSRF2,
+			"name":       "Post Revoke Token",
+		})
+		if tokAfterRevokeResp.StatusCode != http.StatusFound || !strings.HasPrefix(tokAfterRevokeResp.Header.Get("Location"), base+"/auth/login") {
+			t.Fatalf("%s: revoked impersonator POST /auth/tokens = (%d, %q), want 302 -> /auth/login", dialect, tokAfterRevokeResp.StatusCode, tokAfterRevokeResp.Header.Get("Location"))
+		}
+		if cnt := countBobAPITokens(); cnt != 1 {
+			t.Fatalf("%s: token count changed after revoked impersonation POST /auth/tokens: %d", dialect, cnt)
+		}
+		stopRevokedResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/stop-impersonating", map[string]string{
+			"_csrfToken": bobDashCSRF2,
+		})
+		if stopRevokedResp.StatusCode != http.StatusFound || !strings.HasPrefix(stopRevokedResp.Header.Get("Location"), base+"/auth/login") {
+			t.Fatalf("%s: revoked impersonator POST /admin/stop-impersonating = (%d, %q), want 302 -> /auth/login", dialect, stopRevokedResp.StatusCode, stopRevokedResp.Header.Get("Location"))
+		}
+
+		// Bob's own independent browser session remains unaffected.
+		if bobOwnDash, bobOwnBody := mustGet(t, bobClient, srv.URL+"/dashboard"); bobOwnDash.StatusCode != http.StatusOK || !strings.Contains(bobOwnBody, bob.Email) {
+			t.Fatalf("%s: Bob's own session broken after Alice revoke: %d", dialect, bobOwnDash.StatusCode)
+		}
+
+		// (H1): Charlie (super-admin) impersonates Bob -> Charlie completes password reset ->
+		// Charlie's impersonating session is immediately killed (302 -> /auth/login on /dashboard
+		// AND cannot call POST /admin/stop-impersonating).
+		_, charlieAdmHTML := mustGet(t, charlieClient, srv.URL+"/admin")
+		impBobCharlieResp, _ := mustPostForm(t, charlieClient, srv.URL+"/admin/impersonate", map[string]string{
+			"_csrfToken": extractInputCSRF(t, charlieAdmHTML),
+			"user_id":    bob.ID,
+		})
+		if impBobCharlieResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: Charlie impersonate Bob = %d", dialect, impBobCharlieResp.StatusCode)
+		}
+		_, charlieBobDashHTML := mustGet(t, charlieClient, srv.URL+"/dashboard")
+		charlieBobCSRF := extractInputCSRF(t, charlieBobDashHTML)
+
+		memMailer.Reset()
+		anonReset := newClient()
+		_, forgotHTML := mustGet(t, anonReset, srv.URL+"/auth/forgot-password")
+		fResp, _ := mustPostForm(t, anonReset, srv.URL+"/auth/forgot-password", map[string]string{
+			"_csrfToken": extractInputCSRF(t, forgotHTML),
+			"email":      charlie.Email,
+		})
+		if fResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: Charlie forgot-password = %d", dialect, fResp.StatusCode)
+		}
+		if _, jErr := jobs.RunAllPending(ctx, conn, a.JobRegistry()); jErr != nil {
+			t.Fatalf("%s: RunAllPending Charlie reset: %v", dialect, jErr)
+		}
+		charlieResetTok := extractLinkToken(t, memMailer.Last().GetBodyText(), base+"/auth/reset-password?token=")
+		_, charlieResetHTML := mustGet(t, anonReset, srv.URL+"/auth/reset-password?token="+charlieResetTok)
+		charlieResetDone, _ := mustPostForm(t, anonReset, srv.URL+"/auth/reset-password", map[string]string{
+			"_csrfToken": extractInputCSRF(t, charlieResetHTML),
+			"token":      charlieResetTok,
+			"password":   "charlie-reset-secret-456",
+		})
+		if charlieResetDone.StatusCode != http.StatusFound || charlieResetDone.Header.Get("Location") != base+"/auth/login" {
+			t.Fatalf("%s: Charlie reset-password = %d Location=%q", dialect, charlieResetDone.StatusCode, charlieResetDone.Header.Get("Location"))
+		}
+
+		// Charlie's impersonating session is dead on both /dashboard and POST /admin/stop-impersonating.
+		if r, _ := mustGet(t, charlieClient, srv.URL+"/dashboard"); r.StatusCode != http.StatusFound || !strings.HasPrefix(r.Header.Get("Location"), base+"/auth/login") {
+			t.Fatalf("%s: H1 impersonating session survived password reset on /dashboard! status=%d loc=%q", dialect, r.StatusCode, r.Header.Get("Location"))
+		}
+		if r, _ := mustPostForm(t, charlieClient, srv.URL+"/admin/stop-impersonating", map[string]string{
+			"_csrfToken": charlieBobCSRF,
+		}); r.StatusCode != http.StatusFound || !strings.HasPrefix(r.Header.Get("Location"), base+"/auth/login") {
+			t.Fatalf("%s: H1 impersonating session survived password reset on /admin/stop-impersonating! status=%d loc=%q", dialect, r.StatusCode, r.Header.Get("Location"))
+		}
+		if bobOwnDash2, _ := mustGet(t, bobClient, srv.URL+"/dashboard"); bobOwnDash2.StatusCode != http.StatusOK {
+			t.Fatalf("%s: Bob's own session broken after Charlie password reset: %d", dialect, bobOwnDash2.StatusCode)
+		}
+
+		// (H2 Direct DB Revocation / All-Paths Middleware): Charlie logs back in and impersonates Bob,
+		// then is_super_admin is revoked directly in SQL (without calling InvalidateUserSessions).
+		// All-paths PrefixMiddleware immediately destroys the session on /w/bob-ws and redirects 302 -> /auth/login.
+		_, cLoginHTML := mustGet(t, charlieClient, srv.URL+"/auth/login")
+		cLoginResp, _ := mustPostForm(t, charlieClient, srv.URL+"/auth/login", map[string]string{
+			"_csrfToken": extractInputCSRF(t, cLoginHTML),
+			"email":      charlie.Email,
+			"password":   "charlie-reset-secret-456",
+		})
+		if cLoginResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: Charlie re-login failed: %d", dialect, cLoginResp.StatusCode)
+		}
+		_, charlieAdmHTML2 := mustGet(t, charlieClient, srv.URL+"/admin")
+		impBobCharlieResp2, _ := mustPostForm(t, charlieClient, srv.URL+"/admin/impersonate", map[string]string{
+			"_csrfToken": extractInputCSRF(t, charlieAdmHTML2),
+			"user_id":    bob.ID,
+		})
+		if impBobCharlieResp2.StatusCode != http.StatusFound {
+			t.Fatalf("%s: Charlie second impersonate Bob = %d", dialect, impBobCharlieResp2.StatusCode)
+		}
+		if _, err := conn.Execute(ctx, fmt.Sprintf("UPDATE %s SET %s = ? WHERE %s = ?", qi("users"), qi("is_super_admin"), qi("id")), false, charlie.ID); err != nil {
+			t.Fatalf("%s: direct SQL revoke super-admin: %v", dialect, err)
+		}
+		wsRevokedResp, _ := mustGet(t, charlieClient, srv.URL+"/w/"+bobWS.Slug)
+		if wsRevokedResp.StatusCode != http.StatusFound || wsRevokedResp.Header.Get("Location") != base+"/auth/login" || wsRevokedResp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: H2 direct DB revoke GET /w/%s = (%d, %q, cc=%q), want 302 -> /auth/login",
+				dialect, bobWS.Slug, wsRevokedResp.StatusCode, wsRevokedResp.Header.Get("Location"), wsRevokedResp.Header.Get("Cache-Control"))
+		}
+		// Session was destroyed on the first request so subsequent requests remain unauthenticated.
+		if dashAfterDBRevoke, _ := mustGet(t, charlieClient, srv.URL+"/dashboard"); dashAfterDBRevoke.StatusCode != http.StatusFound || !strings.HasPrefix(dashAfterDBRevoke.Header.Get("Location"), base+"/auth/login") {
+			t.Fatalf("%s: H2 session survived after all-paths middleware destruction: %d loc=%q", dialect, dashAfterDBRevoke.StatusCode, dashAfterDBRevoke.Header.Get("Location"))
 		}
 
 		auditMu.Lock()

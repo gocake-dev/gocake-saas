@@ -917,6 +917,94 @@ func TestMultiTokenBearerAPIAndTokenUI3DB(t *testing.T) {
 	})
 }
 
+func TestAPITokensBlockedWhileImpersonating3DB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		plug, conn, _, srv := setupAuthEnvWithConfig(t, dsn, nil)
+
+		bob, _, err := plug.UserStore().Register(ctx, map[string]any{
+			"email":    "bob.imp.tok@example.com",
+			"name":     "Bob Target",
+			"password": "bob-target-password-123",
+		})
+		if err != nil {
+			t.Fatalf("%s: register bob: %v", dialect, err)
+		}
+
+		// Bob logs in normally and creates 1 active personal API token.
+		bobBrowser := newNoRedirectClient(t)
+		loginAs(t, bobBrowser, srv.URL, "bob.imp.tok@example.com", "bob-target-password-123")
+		bobCSRF := fetchCSRF(t, bobBrowser, srv.URL+"/auth/tokens")
+		createResp, createBody := doPostForm(t, bobBrowser, srv.URL+"/auth/tokens", url.Values{
+			"_csrfToken": {bobCSRF},
+			"name":       {"Bob Legit Token"},
+		})
+		if createResp.StatusCode != http.StatusCreated {
+			t.Fatalf("%s: Bob create legit token = %d body=%s", dialect, createResp.StatusCode, createBody)
+		}
+		rawLegitTok := extractRawTokenSecret(t, createBody)
+		legitTokID := lookupTokenIDByHash(t, ctx, conn, authentication.HashToken(rawLegitTok))
+
+		// Construct an impersonating session (Auth=bob.ID, AuthImpersonate="super-alice-id").
+		impSessID := "imp-sess-token-test"
+		impPayload, _ := json.Marshal(map[string]any{
+			"Auth":            bob.ID,
+			"AuthImpersonate": "super-alice-id",
+			"Config":          map[string]any{"identified": true},
+		})
+		if err := plug.SessionHandler().Write(ctx, impSessID, impPayload, cakehttp.SessionWrite{}); err != nil {
+			t.Fatalf("%s: Write impersonating session: %v", dialect, err)
+		}
+
+		impClient := newNoRedirectClient(t)
+		srvURL, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		impClient.Jar.SetCookies(srvURL, []*http.Cookie{{
+			Name:  cakehttp.DefaultSessionCookie,
+			Value: impSessID,
+			Path:  "/",
+		}})
+
+		impCSRF := fetchCSRF(t, impClient, srv.URL+"/auth/tokens")
+
+		// POST /auth/tokens while impersonating -> 403 Forbidden and creates 0 new tokens!
+		mintResp, mintBody := doPostForm(t, impClient, srv.URL+"/auth/tokens", url.Values{
+			"_csrfToken": {impCSRF},
+			"name":       {"Backdoor Token"},
+		})
+		if mintResp.StatusCode != http.StatusForbidden || !strings.Contains(mintBody, "API tokens cannot be modified while impersonating another user.") {
+			t.Fatalf("%s: impersonating POST /auth/tokens = (%d, %q), want 403", dialect, mintResp.StatusCode, mintBody)
+		}
+		if cnt := countRows(t, ctx, conn, "SELECT COUNT(*) FROM gocake_auth_tokens WHERE user_id = ? AND purpose = ?", bob.ID, authentication.TokenPurposeAPIToken); cnt != 1 {
+			t.Fatalf("%s: expected Bob token count to remain 1, got %d", dialect, cnt)
+		}
+
+		// POST /auth/tokens/{id}/revoke while impersonating -> 403 Forbidden and leaves Bob's token active!
+		revokeResp, revokeBody := doPostForm(t, impClient, fmt.Sprintf("%s/auth/tokens/%d/revoke", srv.URL, legitTokID), url.Values{
+			"_csrfToken": {impCSRF},
+		})
+		if revokeResp.StatusCode != http.StatusForbidden || !strings.Contains(revokeBody, "API tokens cannot be modified while impersonating another user.") {
+			t.Fatalf("%s: impersonating POST /auth/tokens/%d/revoke = (%d, %q), want 403", dialect, legitTokID, revokeResp.StatusCode, revokeBody)
+		}
+
+		apiReq, err := http.NewRequest(http.MethodGet, srv.URL+"/api/me", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		apiReq.Header.Set("Authorization", "Bearer "+rawLegitTok)
+		apiResp, err := newNoRedirectClient(t).Do(apiReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = apiResp.Body.Close()
+		if apiResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: Bob's legit token was revoked during impersonation! status=%d", dialect, apiResp.StatusCode)
+		}
+	})
+}
+
 func extractRawTokenSecret(t *testing.T, body string) string {
 	t.Helper()
 	m := tokenSecretRe.FindStringSubmatch(body)

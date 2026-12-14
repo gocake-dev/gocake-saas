@@ -795,6 +795,9 @@ func (a *Application) mountDefaultAdminPlugin() error {
 	if cfg.ImpersonatorID == nil {
 		cfg.ImpersonatorID = a.adminImpersonatorID
 	}
+	if cfg.DestroySession == nil {
+		cfg.DestroySession = a.adminDestroySession
+	}
 	customAudit := cfg.Audit
 	cfg.Audit = func(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
 		var firstErr error
@@ -915,6 +918,22 @@ func (a *Application) adminStopImpersonating(req *cakehttp.ServerRequest) error 
 	sess.Delete(adminImpersonateSessionKey)
 	sess.SetIdentified(true)
 	sess.Renew()
+	return sess.Err()
+}
+
+func (a *Application) adminDestroySession(req *cakehttp.ServerRequest) error {
+	if req == nil || req.Session() == nil {
+		return nil
+	}
+	sess := req.Session()
+	if err := sess.Start(); err != nil {
+		sess.Destroy()
+		return err
+	}
+	sess.Delete(adminAuthSessionKey)
+	sess.Delete(adminImpersonateSessionKey)
+	sess.SetIdentified(false)
+	sess.Destroy()
 	return sess.Err()
 }
 

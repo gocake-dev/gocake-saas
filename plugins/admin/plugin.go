@@ -290,35 +290,49 @@ func (p *Plugin) Console(commands *console.CommandCollection) *console.CommandCo
 	return commands
 }
 
-// Middleware attaches the fail-closed super-admin prefix gate and no-store
-// cache policy for /admin and /admin/*.
+// Middleware attaches the fail-closed super-admin prefix gate, all-paths
+// impersonator verification, and no-store cache policy for /admin and /admin/*.
 func (p *Plugin) Middleware(queue *cakehttp.MiddlewareQueue) *cakehttp.MiddlewareQueue {
 	return queue.Add(p.PrefixMiddleware())
 }
 
-// PrefixMiddleware returns the middleware enforcing super-admin access on /admin
-// and /admin/* (including percent-encoded, double-slash, and traversal paths).
+// PrefixMiddleware verifies on every request that any active impersonator
+// still holds verified super-admin privileges (destroying the session and
+// rejecting/redirecting immediately if revoked) and enforces super-admin access
+// on /admin and /admin/* (including encoded, double-slash, and traversal paths).
 func (p *Plugin) PrefixMiddleware() cakehttp.Middleware {
 	return cakehttp.MiddlewareFunc(func(req *cakehttp.ServerRequest, next cakehttp.Handler) (*cakehttp.Response, error) {
-		if req == nil || !isAdminRequest(req) {
+		if req == nil {
 			return next.Handle(req)
 		}
 
 		ctx := req.Context()
+		// Check on EVERY incoming request (not just /admin/*) so an ex-admin
+		// whose super-admin role was revoked cannot remain logged in as the
+		// impersonated user on /dashboard, /w/{slug}, or any other route.
+		impID, impersonating := p.impersonatorID(req)
+		if impersonating {
+			isSuper, err := p.checkSuperAdmin(ctx, impID)
+			if err != nil || !isSuper {
+				p.destroyImpersonatedSession(req)
+				return nil, revokedImpersonationError(req)
+			}
+		}
+
+		if !isAdminRequest(req) {
+			return next.Handle(req)
+		}
+
 		uid, authenticated := p.currentUserID(ctx, req)
 		if !authenticated {
 			return nil, unauthenticatedError()
 		}
 
-		// While impersonating, only POST /admin/stop-impersonating is allowed, and
-		// ONLY when the recorded impersonator still holds verified super-admin status.
-		if impID, impersonating := p.impersonatorID(req); impersonating {
+		// While impersonating, only POST /admin/stop-impersonating is allowed (and
+		// the impersonator's super-admin status was already verified above).
+		if impersonating {
 			if !isStopImpersonatingRequest(req) {
 				return nil, forbiddenError("Stop impersonating before accessing admin.", ErrForbidden)
-			}
-			isSuper, err := p.checkSuperAdmin(ctx, impID)
-			if err != nil || !isSuper {
-				return nil, forbiddenError("Super-admin privileges are required.", ErrForbidden)
 			}
 			resp, nextErr := next.Handle(req)
 			if resp != nil {
@@ -396,6 +410,52 @@ func (p *Plugin) checkSuperAdmin(ctx context.Context, userID string) (bool, erro
 		return false, err
 	}
 	return true, nil
+}
+
+func (p *Plugin) destroyImpersonatedSession(req *cakehttp.ServerRequest) {
+	if req == nil {
+		return
+	}
+	if p.cfg.DestroySession != nil {
+		if err := p.cfg.DestroySession(req); err != nil {
+			p.logger.ErrorContext(req.Context(), "admin: destroy impersonated session failed", "error", err)
+		}
+		return
+	}
+	if sess := req.Session(); sess != nil {
+		_ = sess.Start()
+		sess.Delete("Auth")
+		sess.Delete("AuthImpersonate")
+		sess.SetIdentified(false)
+		sess.Destroy()
+	}
+}
+
+func revokedImpersonationError(req *cakehttp.ServerRequest) error {
+	if wantsJSONOrAPI(req) {
+		return forbiddenError("Super-admin privileges are required.", ErrForbidden)
+	}
+	return &routing.RedirectError{
+		Location: routing.URL("/auth/login", true),
+		Status:   http.StatusFound,
+		Headers:  http.Header{"Cache-Control": {"no-store"}},
+	}
+}
+
+func wantsJSONOrAPI(req *cakehttp.ServerRequest) bool {
+	if req == nil {
+		return false
+	}
+	for _, raw := range requestPathCandidates(req) {
+		clean := strings.ToLower(cleanNormalizedPath(raw))
+		if clean == "/api" || strings.HasPrefix(clean, "/api/") || strings.HasSuffix(clean, ".json") {
+			return true
+		}
+	}
+	if hr := req.HTTPRequest(); hr != nil {
+		return cakehttp.WantsJSONError(hr)
+	}
+	return false
 }
 
 func (p *Plugin) now() time.Time {

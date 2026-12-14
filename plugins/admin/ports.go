@@ -110,6 +110,7 @@ type Config struct {
 	Impersonate              func(req *cakehttp.ServerRequest, targetUserID string) error
 	StopImpersonating        func(req *cakehttp.ServerRequest) error
 	ImpersonatorID           func(req *cakehttp.ServerRequest) (string, bool)
+	DestroySession           func(req *cakehttp.ServerRequest) error
 	Audit                    AuditFunc
 	Logger                   *slog.Logger
 	Now                      func() time.Time
