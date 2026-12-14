@@ -22,20 +22,29 @@ const (
 )
 
 var (
-	fieldControlReplacer = strings.NewReplacer("\r", " ", "\n", " ", "\x00", "")
-	sensitiveMetaKeys    = map[string]bool{
-		"password":      true,
-		"password_hash": true,
-		"token":         true,
-		"raw_token":     true,
-		"token_hash":    true,
-		"secret":        true,
-		"api_key":       true,
-		"private_key":   true,
-		"authorization": true,
-		"cookie":        true,
+	fieldControlReplacer    = strings.NewReplacer("\r", " ", "\n", " ", "\x00", "")
+	sensitiveMetaSubstrings = []string{
+		"password",
+		"token",
+		"secret",
+		"api_key",
+		"apikey",
+		"private_key",
+		"authorization",
+		"cookie",
+		"credential",
 	}
 )
+
+func isSensitiveMetaKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	for _, sub := range sensitiveMetaSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
 
 // ActivityEvent represents a single tenant-scoped workspace audit event row.
 type ActivityEvent struct {
@@ -309,7 +318,7 @@ func sanitizeMetaMap(meta map[string]any) map[string]any {
 		if cleanKey == "" {
 			continue
 		}
-		if sensitiveMetaKeys[strings.ToLower(cleanKey)] {
+		if isSensitiveMetaKey(cleanKey) {
 			out[cleanKey] = "[redacted]"
 			continue
 		}

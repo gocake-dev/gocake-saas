@@ -1877,23 +1877,18 @@ func TestApplicationActivityE2EMultiDB(t *testing.T) {
 			t.Fatalf("%s: SSE response status=%d cc=%q", dialect, sseResp.StatusCode, sseResp.Header.Get("Cache-Control"))
 		}
 		sseReader := bufio.NewReader(sseResp.Body)
-		var replayedFrames []string
-		for range 2 {
-			f, readErr := readAppSSEFrame(sseReader)
-			if readErr != nil {
-				_ = sseResp.Body.Close()
-				t.Fatalf("%s: read replayed SSE frame: %v", dialect, readErr)
-			}
-			replayedFrames = append(replayedFrames, f)
-		}
-		joinedReplay := strings.Join(replayedFrames, "\n")
-		if !strings.Contains(joinedReplay, "alpha.seeded") || !strings.Contains(joinedReplay, "auth.login") {
+		replayedFrame, readErr := readAppSSEFrame(sseReader)
+		if readErr != nil {
 			_ = sseResp.Body.Close()
-			t.Fatalf("%s: expected alpha.seeded and auth.login in replay, got:\n%s", dialect, joinedReplay)
+			t.Fatalf("%s: read replayed SSE frame: %v", dialect, readErr)
 		}
-		if strings.Contains(joinedReplay, "beta.seeded") {
+		if !strings.Contains(replayedFrame, "alpha.seeded") {
 			_ = sseResp.Body.Close()
-			t.Fatalf("%s: cross-tenant Last-Event-ID leaked Beta events:\n%s", dialect, joinedReplay)
+			t.Fatalf("%s: expected alpha.seeded in replay, got:\n%s", dialect, replayedFrame)
+		}
+		if strings.Contains(replayedFrame, "beta.seeded") || strings.Contains(replayedFrame, "auth.login") {
+			_ = sseResp.Body.Close()
+			t.Fatalf("%s: replay leaked cross-tenant or account-level auth event:\n%s", dialect, replayedFrame)
 		}
 
 		// Trigger real tenancy action via HTTP (invite Carol/Dave) -> live SSE delivery!
@@ -1969,13 +1964,34 @@ func TestApplicationActivityE2EMultiDB(t *testing.T) {
 		if len(actNonceMatch) != 2 || !strings.Contains(actCSP, "'nonce-"+html.UnescapeString(actNonceMatch[1])+"'") {
 			t.Fatalf("%s: missing matching CSP nonce on /w/alpha/activity: csp=%q", dialect, actCSP)
 		}
-		for _, wantVerb := range []string{"alpha.seeded", "auth.login", "tenancy.invite_created", "worker.sync_completed"} {
+		for _, wantVerb := range []string{"alpha.seeded", "tenancy.invite_created", "worker.sync_completed"} {
 			if !strings.Contains(actHTML, wantVerb) {
 				t.Fatalf("%s: /w/alpha/activity missing %q:\n%s", dialect, wantVerb, actHTML)
 			}
 		}
+		// Fable M1 regression: account-level auth events must NEVER fan out into workspace feeds.
+		if strings.Contains(actHTML, "auth.login") {
+			t.Fatalf("%s: /w/alpha/activity leaked account-level auth.login event:\n%s", dialect, actHTML)
+		}
 		if strings.Contains(actHTML, "beta.seeded") {
 			t.Fatalf("%s: /w/alpha/activity leaked Beta event:\n%s", dialect, actHTML)
+		}
+
+		// Fable M2 regression: an unverified workspace owner must NEVER receive daily digest emails.
+		unverifiedOwner, _, err := a.Auth().UserStore().Register(ctx, map[string]any{
+			"name":     "Unverified Owner",
+			"email":    "unverified-digest@example.com",
+			"password": "super-secret-pass-123",
+		})
+		if err != nil {
+			t.Fatalf("%s: register unverified owner: %v", dialect, err)
+		}
+		spamWS, _, err := a.Tenancy().Store().CreateWorkspace(ctx, unverifiedOwner.ID, "Unverified Workspace", "unverified-ws")
+		if err != nil {
+			t.Fatalf("%s: create unverified workspace: %v", dialect, err)
+		}
+		if err := a.Activity().Record(ctx, spamWS.ID, unverifiedOwner.ID, "spam.event", "obj:1", nil); err != nil {
+			t.Fatalf("%s: record unverified workspace event: %v", dialect, err)
 		}
 
 		// Daily digest cron test: drain pending invite mail first, then enqueue activity.daily_digest at 08:00 UTC.
@@ -2046,7 +2062,7 @@ func TestApplicationActivityE2EMultiDB(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, readErr := io.ReadAll(capResp.Body)
+		_, readErr = io.ReadAll(capResp.Body)
 		_ = capResp.Body.Close()
 		elapsed := time.Since(start)
 		if readErr != nil {

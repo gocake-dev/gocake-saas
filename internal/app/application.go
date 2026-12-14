@@ -558,24 +558,13 @@ func (a *Application) recordAuthAudit(ctx context.Context, wsID, actorID, verb, 
 	if a.activityPlugin == nil {
 		return nil
 	}
-	if strings.TrimSpace(wsID) != "" {
-		return a.activityPlugin.Record(ctx, wsID, actorID, verb, object, meta)
-	}
-	uid := strings.TrimSpace(actorID)
-	if uid == "" || a.tenancyPlugin == nil {
+	// Never fan out account-level (workspace-less) auth events into workspaces
+	// the actor belongs to; that would leak personal auth metadata (e.g., API
+	// token names or login activity) to other workspaces' members.
+	if strings.TrimSpace(wsID) == "" {
 		return nil
 	}
-	workspaces, err := a.tenancyPlugin.Store().ListWorkspacesForUser(ctx, uid)
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, uw := range workspaces {
-		if recErr := a.activityPlugin.Record(ctx, uw.Workspace.ID, uid, verb, object, meta); recErr != nil {
-			errs = append(errs, recErr)
-		}
-	}
-	return errors.Join(errs...)
+	return a.activityPlugin.Record(ctx, wsID, actorID, verb, object, meta)
 }
 
 func (a *Application) workspaceDigestTargets(ctx context.Context) ([]activity.DigestWorkspace, error) {
@@ -607,6 +596,20 @@ func (a *Application) workspaceDigestTargets(ctx context.Context) ([]activity.Di
 					continue
 				}
 				return nil, lookupErr
+			}
+			// Only send digest emails to verified email addresses so unverified
+			// accounts cannot be used as a daily email relay.
+			verifiedUID, verifyErr := a.authPlugin.IDByVerifiedEmail(ctx, resolved)
+			if verifyErr != nil {
+				if errors.Is(verifyErr, auth.ErrUserNotFound) || errors.Is(verifyErr, auth.ErrEmailNotVerified) {
+					emailByUser[m.UserID] = ""
+					continue
+				}
+				return nil, verifyErr
+			}
+			if verifiedUID != m.UserID {
+				emailByUser[m.UserID] = ""
+				continue
 			}
 			email = resolved
 			emailByUser[m.UserID] = email

@@ -242,13 +242,22 @@ func (p *Plugin) Record(ctx context.Context, wsID, actorID, verb, object string,
 	conn, connErr := p.store.connProvider()
 	if connErr == nil && conn != nil && conn.InTransaction(ctx) {
 		if _, isDBPoll := hub.Broker().(*realtime.DBPollBroker); isDBPoll {
-			return hub.Publish(ctx, topic, rtEvent)
+			if pubErr := hub.Publish(ctx, topic, rtEvent); pubErr != nil {
+				p.logger.Warn("activity: realtime publish failed", "workspace_id", ev.WorkspaceID, "event_id", ev.ID, "error", pubErr)
+			}
+			return nil
 		}
 		return conn.AfterCommit(ctx, func(afterCtx context.Context) error {
-			return hub.Publish(afterCtx, topic, rtEvent)
+			if pubErr := hub.Publish(afterCtx, topic, rtEvent); pubErr != nil {
+				p.logger.Warn("activity: post-commit realtime publish failed", "workspace_id", ev.WorkspaceID, "event_id", ev.ID, "error", pubErr)
+			}
+			return nil
 		})
 	}
-	return hub.Publish(ctx, topic, rtEvent)
+	if pubErr := hub.Publish(ctx, topic, rtEvent); pubErr != nil {
+		p.logger.Warn("activity: realtime publish failed", "workspace_id", ev.WorkspaceID, "event_id", ev.ID, "error", pubErr)
+	}
+	return nil
 }
 
 func (p *Plugin) replayEvents(ctx context.Context, wsID, lastEventID string) ([]realtime.Event, error) {
