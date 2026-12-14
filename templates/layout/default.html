@@ -23,6 +23,11 @@
           {{ if (identity).IsLoggedIn }}
             <li><a class="nav-link" href="/dashboard">Dashboard</a></li>
             <li><a class="nav-link" href="/workspaces">Workspaces</a></li>
+            {{ if .activeWorkspaceSlug }}
+              <li><a class="nav-link" href="/w/{{ .activeWorkspaceSlug }}">Workspace</a></li>
+              <li><a class="nav-link" href="/w/{{ .activeWorkspaceSlug }}/members">Members</a></li>
+              <li><a class="nav-link" href="/w/{{ .activeWorkspaceSlug }}/billing">Billing</a></li>
+            {{ end }}
             <li>{{ (form).PostButton "Sign out" "/auth/logout" "class" "btn btn-sm" "form.class" "nav-logout-form" }}</li>
           {{ else }}
             <li><a class="nav-link" href="/auth/login">Sign in</a></li>

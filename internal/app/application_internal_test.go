@@ -12,6 +12,7 @@ func TestMiddlewareNeverEnqueuesNilOnCrossOriginError(t *testing.T) {
 	a, err := New(
 		WithLogger(slog.New(slog.DiscardHandler)),
 		WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		WithAllowDevBillingInProd(),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)

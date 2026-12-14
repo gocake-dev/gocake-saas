@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,7 @@ import (
 	"github.com/gocake-dev/gocake-saas/internal/app"
 	"github.com/gocake-dev/gocake-saas/plugins/activity"
 	"github.com/gocake-dev/gocake-saas/plugins/auth"
+	"github.com/gocake-dev/gocake-saas/plugins/billing"
 	"github.com/gocake-dev/gocake-saas/plugins/tenancy"
 	"github.com/gocake-dev/gocake-saas/testutil"
 )
@@ -195,7 +197,10 @@ func (c *echoController) SessionTest(_ context.Context) error {
 
 func newTestApp(t *testing.T, opts ...app.Option) *app.Application {
 	t.Helper()
-	base := []app.Option{app.WithLogger(slog.New(slog.DiscardHandler))}
+	base := []app.Option{
+		app.WithLogger(slog.New(slog.DiscardHandler)),
+		app.WithAllowDevBillingInProd(),
+	}
 	a, err := app.New(append(base, opts...)...)
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
@@ -245,7 +250,7 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		if err := json.Unmarshal([]byte(inspectOut), &report); err != nil {
 			t.Fatalf("%s: invalid inspect JSON: %v\n%s", dialect, err, inspectOut)
 		}
-		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 12 || len(report.Migrations.Pending) != 0 {
+		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 14 || len(report.Migrations.Pending) != 0 {
 			t.Fatalf("%s: unexpected migration state: %+v", dialect, report.Migrations)
 		}
 
@@ -680,7 +685,10 @@ func TestDefaultLoggerDoesNotDiscardErrors(t *testing.T) {
 	slog.SetDefault(slog.New(rec))
 	t.Cleanup(func() { slog.SetDefault(orig) })
 
-	a, err := app.New(app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"))
+	a, err := app.New(
+		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithAllowDevBillingInProd(),
+	)
 	if err != nil {
 		t.Fatalf("app.New: %v", err)
 	}
@@ -717,7 +725,10 @@ func TestSecuritySaltProductionGuard(t *testing.T) {
 	}
 
 	// Explicit WithSecuritySalt succeeds in DEBUG=false without writing tmp/security-salt.
-	a, err := app.New(app.WithSecuritySalt("explicit-test-salt-at-least-32-chars-long-00"))
+	a, err := app.New(
+		app.WithSecuritySalt("explicit-test-salt-at-least-32-chars-long-00"),
+		app.WithAllowDevBillingInProd(),
+	)
 	if err != nil {
 		t.Fatalf("New with WithSecuritySalt: %v", err)
 	}
@@ -747,7 +758,7 @@ func TestSecuritySaltProductionGuard(t *testing.T) {
 	// GOCAKE_DEV_PORT != "" permits dev fallback even when DEBUG=false.
 	t.Setenv("DEBUG", "false")
 	t.Setenv("GOCAKE_DEV_PORT", "8765")
-	devPortApp, err := app.New()
+	devPortApp, err := app.New(app.WithAllowDevBillingInProd())
 	if err != nil {
 		t.Fatalf("New with GOCAKE_DEV_PORT: %v", err)
 	}
@@ -760,6 +771,7 @@ func TestAddPluginErrorsHookOrderingAndMiddlewareSafety(t *testing.T) {
 	p2 := newTestEchoPlugin(nil)
 	if _, err := app.New(
 		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithAllowDevBillingInProd(),
 		app.WithPlugins(p1, p2),
 	); err == nil || !errors.Is(err, core.ErrPluginExists) {
 		t.Fatalf("expected ErrPluginExists on duplicate plugins, got %v", err)
@@ -768,6 +780,7 @@ func TestAddPluginErrorsHookOrderingAndMiddlewareSafety(t *testing.T) {
 	// Invalid trusted origin must fail in New instead of producing a nil middleware.
 	if _, err := app.New(
 		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithAllowDevBillingInProd(),
 		app.WithTrustedOrigins("not-a-valid-origin"),
 	); err == nil {
 		t.Fatal("expected error for invalid trusted origin in New")
@@ -1579,6 +1592,422 @@ func TestApplicationTenancyE2EMultiDB(t *testing.T) {
 		auditMu.Unlock()
 		if auditLen < 3 {
 			t.Fatalf("%s: expected tenancy audit callbacks recorded, got %v", dialect, audits)
+		}
+	})
+}
+
+func TestBillingProductionGuard(t *testing.T) {
+	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+	t.Setenv("GOCAKE_DEV_PORT", "")
+	t.Setenv("STRIPE_SECRET_KEY", "")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "")
+
+	// DEBUG=false without Stripe credentials must refuse DevBillingProvider.
+	t.Setenv("DEBUG", "false")
+	if _, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler))); !errors.Is(err, billing.ErrDevBillingInProduction) {
+		t.Fatalf("expected ErrDevBillingInProduction when DEBUG=false without Stripe creds, got %v", err)
+	}
+
+	// DEBUG=false with Stripe credentials succeeds and uses StripeProvider.
+	t.Setenv("STRIPE_SECRET_KEY", "sk_live_or_test_123")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_live_or_test_123")
+	stripeApp, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler)))
+	if err != nil {
+		t.Fatalf("app.New with Stripe creds in DEBUG=false: %v", err)
+	}
+	if stripeApp.Billing() == nil || stripeApp.Billing().IsDevProvider() {
+		t.Fatalf("expected StripeProvider mounted in DEBUG=false, got IsDev=%v", stripeApp.Billing().IsDevProvider())
+	}
+	_ = stripeApp.Close()
+
+	// Partial Stripe credentials must be rejected even when DEBUG=true.
+	t.Setenv("DEBUG", "true")
+	t.Setenv("STRIPE_SECRET_KEY", "sk_test_only")
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "")
+	if _, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler))); err == nil {
+		t.Fatal("expected error for partial Stripe config (missing STRIPE_WEBHOOK_SECRET)")
+	}
+
+	// DEBUG=true with no Stripe credentials succeeds with DevBillingProvider.
+	t.Setenv("STRIPE_SECRET_KEY", "")
+	devApp, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler)))
+	if err != nil {
+		t.Fatalf("app.New in DEBUG=true: %v", err)
+	}
+	if devApp.Billing() == nil || !devApp.Billing().IsDevProvider() {
+		t.Fatal("expected DevBillingProvider in DEBUG=true")
+	}
+	_ = devApp.Close()
+}
+
+func TestApplicationBillingAndSeatLimitE2EMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		testutil.SetDefaultDSN(t, dsn)
+		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
+		t.Setenv("DEBUG", "false")
+		t.Cleanup(func() {
+			_ = routing.SetFullBaseURL("")
+		})
+
+		var (
+			stripeMu     sync.Mutex
+			stripeStatus = billing.StatusActive
+			stripePlan   = billing.PlanPro
+			stripeWSID   string
+			stripeCustID = "cus_e2e_alpha"
+		)
+		stripeMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":  "cs_e2e_1",
+					"url": "https://checkout.stripe.com/c/pay/cs_e2e_1",
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/billing_portal/sessions":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":  "bps_e2e_1",
+					"url": "https://billing.stripe.com/p/session/bps_e2e_1",
+				})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/subscriptions/"):
+				stripeMu.Lock()
+				st := stripeStatus
+				pl := stripePlan
+				ws := stripeWSID
+				cu := stripeCustID
+				stripeMu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":                 strings.TrimPrefix(r.URL.Path, "/v1/subscriptions/"),
+					"object":             "subscription",
+					"customer":           cu,
+					"status":             st,
+					"current_period_end": time.Now().Add(30 * 24 * time.Hour).UTC().Unix(),
+					"metadata": map[string]string{
+						"workspace_id": ws,
+						"plan_code":    pl,
+					},
+					"items": map[string]any{
+						"data": []map[string]any{
+							{"price": map[string]any{"id": "price_" + pl + "_e2e", "metadata": map[string]string{"plan_code": pl}}},
+						},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer stripeMock.Close()
+
+		const webhookSecret = "whsec_e2e_billing_secret"
+		t.Setenv("STRIPE_SECRET_KEY", "sk_test_e2e_billing")
+		t.Setenv("STRIPE_WEBHOOK_SECRET", webhookSecret)
+		t.Setenv("STRIPE_API_BASE_URL", stripeMock.URL)
+		t.Setenv("STRIPE_PRICE_PRO", "price_pro_e2e")
+		t.Setenv("STRIPE_PRICE_TEAM", "price_team_e2e")
+
+		migApp := newTestApp(t, app.WithAppName("Billing SaaS"))
+		migOut := consoletest.NewStubOutput()
+		code, err := console.NewCommandRunner(migApp, "cake").Run(
+			context.Background(),
+			[]string{"cake", "migrations", "migrate", "--no-lock"},
+			console.NewConsoleIo(migOut, consoletest.NewStubOutput(), nil),
+		)
+		if err != nil || code != console.CodeSuccess {
+			t.Fatalf("%s: migrate code=%d err=%v out=%s", dialect, code, err, migOut.Output())
+		}
+		_ = migApp.Close()
+
+		memMailer := mailer.NewMemoryTransport()
+		var (
+			auditMu sync.Mutex
+			audits  []string
+		)
+		a := newTestApp(t,
+			app.WithAppName("Billing SaaS"),
+			app.WithMailerTransport(memMailer),
+			app.WithBillingConfig(billing.Config{
+				Audit: func(_ context.Context, wsID, actorID, verb, object string, _ map[string]any) error {
+					auditMu.Lock()
+					audits = append(audits, verb+":"+wsID+":"+object)
+					auditMu.Unlock()
+					return nil
+				},
+			}),
+		)
+		if a.Billing() == nil || a.Billing().IsDevProvider() {
+			t.Fatalf("%s: expected StripeProvider mounted on Billing()", dialect)
+		}
+
+		datasource.Drop("default")
+		if err := a.Bootstrap(context.Background()); err != nil {
+			t.Fatalf("%s: Bootstrap: %v", dialect, err)
+		}
+		if err := a.InitJobs(); err != nil {
+			t.Fatalf("%s: InitJobs: %v", dialect, err)
+		}
+		if !a.JobRegistry().Has(billing.WebhookProcessJobKind) {
+			t.Fatalf("%s: missing %s in job registry", dialect, billing.WebhookProcessJobKind)
+		}
+		srvCfg, err := a.ServerConfig()
+		if err != nil {
+			t.Fatalf("%s: ServerConfig: %v", dialect, err)
+		}
+		srv := httptest.NewServer(cakehttp.NewServer(a, srvCfg, slog.New(slog.DiscardHandler)))
+		defer srv.Close()
+
+		newClient := func() *http.Client {
+			jar, jarErr := cookiejar.New(nil)
+			if jarErr != nil {
+				t.Fatal(jarErr)
+			}
+			return &http.Client{
+				Jar: jar,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+		}
+
+		ctx := context.Background()
+		const base = "http://127.0.0.1"
+		rawConn, err := datasource.Get("default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := rawConn.(*database.Connection)
+
+		registerVerifyLogin := func(name, email string) *http.Client {
+			t.Helper()
+			cl := newClient()
+			_, regHTML := mustGet(t, cl, srv.URL+"/auth/register")
+			mustPostForm(t, cl, srv.URL+"/auth/register", map[string]string{
+				"_csrfToken": extractInputCSRF(t, regHTML),
+				"name":       name,
+				"email":      email,
+				"password":   "super-secret-pass-123",
+			})
+			if _, jErr := jobs.RunAllPending(ctx, conn, a.JobRegistry()); jErr != nil {
+				t.Fatalf("%s: RunAllPending register %s: %v", dialect, email, jErr)
+			}
+			verifyTok := extractLinkToken(t, memMailer.Last().GetBodyText(), base+"/auth/verify?token=")
+			_, verHTML := mustGet(t, cl, srv.URL+"/auth/verify?token="+verifyTok)
+			mustPostForm(t, cl, srv.URL+"/auth/verify", map[string]string{
+				"_csrfToken": extractInputCSRF(t, verHTML),
+				"token":      verifyTok,
+			})
+			_, loginHTML := mustGet(t, cl, srv.URL+"/auth/login")
+			loginResp, _ := mustPostForm(t, cl, srv.URL+"/auth/login", map[string]string{
+				"_csrfToken": extractInputCSRF(t, loginHTML),
+				"email":      email,
+				"password":   "super-secret-pass-123",
+			})
+			if loginResp.StatusCode != http.StatusFound {
+				t.Fatalf("%s: login %s failed: %d", dialect, email, loginResp.StatusCode)
+			}
+			return cl
+		}
+
+		alice := registerVerifyLogin("Alice Owner", "alice-bill@example.com")
+		bob := registerVerifyLogin("Bob Member", "bob-bill@example.com")
+		memMailer.Reset()
+
+		// Alice creates alpha-bill; Bob creates beta-bill.
+		_, wsHTML := mustGet(t, alice, srv.URL+"/workspaces")
+		mustPostForm(t, alice, srv.URL+"/workspaces", map[string]string{
+			"_csrfToken": extractInputCSRF(t, wsHTML),
+			"name":       "Alpha Billing Org",
+			"slug":       "alpha-bill",
+		})
+		_, wsHTMLBob := mustGet(t, bob, srv.URL+"/workspaces")
+		mustPostForm(t, bob, srv.URL+"/workspaces", map[string]string{
+			"_csrfToken": extractInputCSRF(t, wsHTMLBob),
+			"name":       "Beta Billing Org",
+			"slug":       "beta-bill",
+		})
+
+		alphaWS, err := a.Tenancy().Store().FindWorkspaceBySlug(ctx, "alpha-bill")
+		if err != nil || alphaWS == nil {
+			t.Fatalf("%s: FindWorkspaceBySlug: (%+v, %v)", dialect, alphaWS, err)
+		}
+		stripeMu.Lock()
+		stripeWSID = alphaWS.ID
+		stripeMu.Unlock()
+
+		// Workspace page nav discovers /w/alpha-bill/billing.
+		showResp, showBody := mustGet(t, alice, srv.URL+"/w/alpha-bill")
+		if showResp.StatusCode != http.StatusOK || !strings.Contains(showBody, `/w/alpha-bill/billing`) {
+			t.Fatalf("%s: GET /w/alpha-bill missing billing nav link (%d):\n%s", dialect, showResp.StatusCode, showBody)
+		}
+
+		// Anti-IDOR: Alice cannot view or mutate Bob's /w/beta-bill/billing (404).
+		if idorGet, _ := mustGet(t, alice, srv.URL+"/w/beta-bill/billing"); idorGet.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: cross-tenant GET /w/beta-bill/billing = %d, want 404", dialect, idorGet.StatusCode)
+		}
+		_, aliceBillHTML := mustGet(t, alice, srv.URL+"/w/alpha-bill/billing")
+		aliceCSRF := extractInputCSRF(t, aliceBillHTML)
+		if idorPost, _ := mustPostForm(t, alice, srv.URL+"/w/beta-bill/billing/checkout", map[string]string{
+			"_csrfToken": aliceCSRF,
+			"plan":       billing.PlanPro,
+		}); idorPost.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: cross-tenant POST /w/beta-bill/billing/checkout = %d, want 404", dialect, idorPost.StatusCode)
+		}
+
+		// Free plan enforces 3-seat cap: Alice (1) invites Bob (2) and Charlie (3), then 4th invite is BLOCKED!
+		_, memHTML := mustGet(t, alice, srv.URL+"/w/alpha-bill/members")
+		memCSRF := extractInputCSRF(t, memHTML)
+		for _, email := range []string{"bob-bill@example.com", "charlie-bill@example.com"} {
+			invResp, invBody := mustPostForm(t, alice, srv.URL+"/w/alpha-bill/invites", map[string]string{
+				"_csrfToken": memCSRF,
+				"email":      email,
+				"role":       tenancy.RoleMember,
+			})
+			if invResp.StatusCode != http.StatusFound {
+				t.Fatalf("%s: invite %s = %d body=%s", dialect, email, invResp.StatusCode, invBody)
+			}
+		}
+		if _, err := jobs.RunAllPending(ctx, conn, a.JobRegistry()); err != nil {
+			t.Fatalf("%s: RunAllPending invites: %v", dialect, err)
+		}
+
+		// Bob accepts invite to alpha-bill as member, then tries owner-only checkout -> 403 Forbidden.
+		bobInvTok := extractLinkToken(t, memMailer.Messages()[0].GetBodyText(), base+"/invites/accept?token=")
+		_, accHTML := mustGet(t, bob, srv.URL+"/invites/accept?token="+bobInvTok)
+		mustPostForm(t, bob, srv.URL+"/invites/accept", map[string]string{
+			"_csrfToken": extractInputCSRF(t, accHTML),
+			"token":      bobInvTok,
+		})
+		bobBillResp, bobBillBody := mustGet(t, bob, srv.URL+"/w/alpha-bill/billing")
+		if bobBillResp.StatusCode != http.StatusOK || !strings.Contains(bobBillBody, "3 / 3") {
+			t.Fatalf("%s: member GET /w/alpha-bill/billing = (%d, body=%s)", dialect, bobBillResp.StatusCode, bobBillBody)
+		}
+		_, bobBetaHTML := mustGet(t, bob, srv.URL+"/w/beta-bill/billing")
+		bobCSRF := extractInputCSRF(t, bobBetaHTML)
+		if bobChk, _ := mustPostForm(t, bob, srv.URL+"/w/alpha-bill/billing/checkout", map[string]string{
+			"_csrfToken": bobCSRF,
+			"plan":       billing.PlanPro,
+		}); bobChk.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: member POST /checkout = %d, want 403", dialect, bobChk.StatusCode)
+		}
+
+		// 4th seat on free plan MUST fail with 422 "Workspace seat limit reached."!
+		blockedResp, blockedBody := mustPostForm(t, alice, srv.URL+"/w/alpha-bill/invites", map[string]string{
+			"_csrfToken": memCSRF,
+			"email":      "dave-bill@example.com",
+			"role":       tenancy.RoleMember,
+		})
+		if blockedResp.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(blockedBody, "Workspace seat limit reached.") {
+			t.Fatalf("%s: 4th seat on free plan = (%d, body=%s), want 422 seat limit", dialect, blockedResp.StatusCode, blockedBody)
+		}
+
+		// Owner checkout starts Stripe session and redirects to validated https:// URL.
+		chkResp, _ := mustPostForm(t, alice, srv.URL+"/w/alpha-bill/billing/checkout", map[string]string{
+			"_csrfToken": aliceCSRF,
+			"plan":       billing.PlanPro,
+		})
+		if chkResp.StatusCode != http.StatusFound || chkResp.Header.Get("Location") != "https://checkout.stripe.com/c/pay/cs_e2e_1" {
+			t.Fatalf("%s: owner checkout = (%d, Location=%q)", dialect, chkResp.StatusCode, chkResp.Header.Get("Location"))
+		}
+
+		// Post Stripe webhook through real cakehttp.Server (BodyParserMiddleware + CrossOriginProtection + CSRF active).
+		postRawWebhook := func(raw []byte, sig string) *http.Response {
+			req, reqErr := http.NewRequest(http.MethodPost, srv.URL+billing.WebhookPath, bytes.NewReader(raw))
+			if reqErr != nil {
+				t.Fatal(reqErr)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			if sig != "" {
+				req.Header.Set("Stripe-Signature", sig)
+			}
+			resp, doErr := srv.Client().Do(req)
+			if doErr != nil {
+				t.Fatalf("%s: POST webhook: %v", dialect, doErr)
+			}
+			_ = resp.Body.Close()
+			return resp
+		}
+
+		upgradeBody := []byte("{\n  \"id\" : \"evt_e2e_pro_1\",\n  \"type\" : \"checkout.session.completed\",\n  \"data\" : {\n    \"object\" : {\n      \"client_reference_id\" : \"" + alphaWS.ID + "\",\n      \"customer\" : \"cus_e2e_alpha\",\n      \"subscription\" : \"sub_e2e_alpha\",\n      \"status\" : \"complete\",\n      \"payment_status\" : \"paid\",\n      \"metadata\" : { \"workspace_id\" : \"" + alphaWS.ID + "\", \"plan_code\" : \"pro\" }\n    }\n  }\n}")
+		upgradeSig := billing.SignWebhookPayload(webhookSecret, upgradeBody, time.Now().UTC())
+
+		// Tampered signature rejected; path traversal rejected by CSRF.
+		if badWH := postRawWebhook(append(bytes.Clone(upgradeBody), ' '), upgradeSig); badWH.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: tampered webhook = %d, want 400", dialect, badWH.StatusCode)
+		}
+		if travResp, _ := mustPost(t, newClient(), srv.URL+"/webhooks/billing/../echo", nil); travResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: webhook traversal = %d, want 403", dialect, travResp.StatusCode)
+		}
+
+		// Valid Stripe webhook -> 200 OK -> background job upgrades plan to Pro (25 seats).
+		if okWH := postRawWebhook(upgradeBody, upgradeSig); okWH.StatusCode != http.StatusOK {
+			t.Fatalf("%s: valid webhook = %d, want 200", dialect, okWH.StatusCode)
+		}
+		if processed, err := jobs.RunAllPending(ctx, conn, a.JobRegistry()); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending upgrade = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+
+		// Replaying the same event_id after completion returns 200 OK and enqueues 0 jobs.
+		if dupWH := postRawWebhook(upgradeBody, upgradeSig); dupWH.StatusCode != http.StatusOK {
+			t.Fatalf("%s: duplicate webhook = %d, want 200", dialect, dupWH.StatusCode)
+		}
+		if processedDup, err := jobs.RunAllPending(ctx, conn, a.JobRegistry()); err != nil || processedDup != 0 {
+			t.Fatalf("%s: duplicate replay enqueued %d jobs", dialect, processedDup)
+		}
+
+		// Billing page reflects Pro (3 / 25), portal opens, AND 4th seat invite now SUCCEEDS!
+		_, proBillBody := mustGet(t, alice, srv.URL+"/w/alpha-bill/billing")
+		if !strings.Contains(proBillBody, "3 / 25") || !strings.Contains(proBillBody, "Pro") {
+			t.Fatalf("%s: expected Pro and 3 / 25 on billing page:\n%s", dialect, proBillBody)
+		}
+		portalResp, _ := mustPostForm(t, alice, srv.URL+"/w/alpha-bill/billing/portal", map[string]string{
+			"_csrfToken": aliceCSRF,
+		})
+		if portalResp.StatusCode != http.StatusFound || portalResp.Header.Get("Location") != "https://billing.stripe.com/p/session/bps_e2e_1" {
+			t.Fatalf("%s: owner portal = (%d, Location=%q)", dialect, portalResp.StatusCode, portalResp.Header.Get("Location"))
+		}
+
+		unlockedResp, unlockedBody := mustPostForm(t, alice, srv.URL+"/w/alpha-bill/invites", map[string]string{
+			"_csrfToken": memCSRF,
+			"email":      "dave-bill@example.com",
+			"role":       tenancy.RoleMember,
+		})
+		if unlockedResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: 4th invite after Pro upgrade = %d body=%s", dialect, unlockedResp.StatusCode, unlockedBody)
+		}
+		if _, err := jobs.RunAllPending(ctx, conn, a.JobRegistry()); err != nil {
+			t.Fatalf("%s: RunAllPending 4th invite: %v", dialect, err)
+		}
+
+		// Canceled subscription webhook drops seats back to free (3) and blocks 5th invite.
+		stripeMu.Lock()
+		stripeStatus = billing.StatusCanceled
+		stripeMu.Unlock()
+		cancelBody := []byte(`{"id":"evt_e2e_cancel_2","type":"customer.subscription.deleted","data":{"object":{"id":"sub_e2e_alpha","object":"subscription","customer":"cus_e2e_alpha","status":"canceled","metadata":{"workspace_id":"` + alphaWS.ID + `","plan_code":"pro"}}}}`)
+		cancelSig := billing.SignWebhookPayload(webhookSecret, cancelBody, time.Now().UTC())
+		if cWH := postRawWebhook(cancelBody, cancelSig); cWH.StatusCode != http.StatusOK {
+			t.Fatalf("%s: cancel webhook = %d, want 200", dialect, cWH.StatusCode)
+		}
+		if processed, err := jobs.RunAllPending(ctx, conn, a.JobRegistry()); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending cancel = (%d, %v)", dialect, processed, err)
+		}
+		if limit, err := a.Billing().SeatLimit(ctx, alphaWS.ID); err != nil || limit != billing.DefaultFreeSeats {
+			t.Fatalf("%s: SeatLimit after cancel = (%d, %v), want 3", dialect, limit, err)
+		}
+		reBlockedResp, reBlockedBody := mustPostForm(t, alice, srv.URL+"/w/alpha-bill/invites", map[string]string{
+			"_csrfToken": memCSRF,
+			"email":      "eve-bill@example.com",
+			"role":       tenancy.RoleMember,
+		})
+		if reBlockedResp.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(reBlockedBody, "Workspace seat limit reached.") {
+			t.Fatalf("%s: 5th invite after cancel = (%d, body=%s), want 422 seat limit", dialect, reBlockedResp.StatusCode, reBlockedBody)
+		}
+
+		auditMu.Lock()
+		auditCount := len(audits)
+		auditMu.Unlock()
+		if auditCount < 2 {
+			t.Fatalf("%s: expected billing audit callbacks recorded, got %v", dialect, audits)
 		}
 	})
 }
