@@ -231,6 +231,9 @@ func (c *AuthController) Logout(ctx context.Context) error {
 		return err
 	}
 	uid, hasUser := CurrentUserIDFromRequest(c.Request())
+	if sess := c.Request().Session(); sess != nil {
+		sess.Delete("AuthImpersonate")
+	}
 	target, err := c.auth.Logout()
 	if err != nil {
 		return err

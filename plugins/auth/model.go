@@ -208,6 +208,28 @@ func (s *UserStore) UpdatePasswordHash(ctx context.Context, userID, passwordHash
 	return err
 }
 
+// SetSuperAdminByEmail grants or revokes super-admin privileges on the existing
+// user matching email. Intended solely for CLI provisioning commands.
+func (s *UserStore) SetSuperAdminByEmail(ctx context.Context, email string, grant bool) error {
+	normalized := NormalizeEmail(email)
+	if !isValidEmailAddress(normalized) {
+		return fmt.Errorf("auth: invalid email address %q", email)
+	}
+	u, err := s.FindByEmail(ctx, normalized)
+	if err != nil {
+		return err
+	}
+	if u == nil {
+		return ErrUserNotFound
+	}
+	now := s.now().UTC().Truncate(time.Microsecond)
+	_, err = s.table.UpdateAll(ctx, map[string]any{
+		"is_super_admin": grant,
+		"updated_at":     now,
+	}, map[string]any{"id": u.ID})
+	return err
+}
+
 // UpdatePassword validates newPassword against the password policy, hashes it
 // using the configured PasswordHasher, and updates userID's stored hash.
 func (s *UserStore) UpdatePassword(ctx context.Context, userID, newPassword string) error {

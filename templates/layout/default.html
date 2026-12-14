@@ -6,9 +6,10 @@
   <meta name="htmx-config" content='{"includeIndicatorStyles": false}'>
   <title>{{fetch "title" "GoCake SaaS"}}</title>
   <link rel="stylesheet" href="/css/app.css">
-  <script src="/js/htmx.min.js" nonce="{{ .cspNonce }}" defer></script>
+  {{ $nav := (appNav) }}
+  <script src="/js/htmx.min.js" nonce="{{ $nav.CSPNonce }}" defer></script>
 </head>
-<body hx-headers='{"X-CSRF-Token": "{{ .csrfToken }}"}'>
+<body hx-headers='{"X-CSRF-Token": "{{ $nav.CSRFToken }}"}'>
   <header class="site-header">
     <div class="container">
       <nav class="nav" aria-label="Main">
@@ -23,10 +24,14 @@
           {{ if (identity).IsLoggedIn }}
             <li><a class="nav-link" href="/dashboard">Dashboard</a></li>
             <li><a class="nav-link" href="/workspaces">Workspaces</a></li>
-            {{ if .activeWorkspaceSlug }}
-              <li><a class="nav-link" href="/w/{{ .activeWorkspaceSlug }}">Workspace</a></li>
-              <li><a class="nav-link" href="/w/{{ .activeWorkspaceSlug }}/members">Members</a></li>
-              <li><a class="nav-link" href="/w/{{ .activeWorkspaceSlug }}/billing">Billing</a></li>
+            {{ if $nav.ActiveWorkspaceSlug }}
+              <li><a class="nav-link" href="/w/{{ $nav.ActiveWorkspaceSlug }}">Workspace</a></li>
+              <li><a class="nav-link" href="/w/{{ $nav.ActiveWorkspaceSlug }}/members">Members</a></li>
+              <li><a class="nav-link" href="/w/{{ $nav.ActiveWorkspaceSlug }}/activity">Activity</a></li>
+              <li><a class="nav-link" href="/w/{{ $nav.ActiveWorkspaceSlug }}/billing">Billing</a></li>
+            {{ end }}
+            {{ if $nav.IsSuperAdmin }}
+              <li><a class="nav-link" href="/admin">Admin</a></li>
             {{ end }}
             <li>{{ (form).PostButton "Sign out" "/auth/logout" "class" "btn btn-sm" "form.class" "nav-logout-form" }}</li>
           {{ else }}
@@ -40,8 +45,26 @@
 
   <main class="main-content">
     <div class="container">
+      {{ if $nav.IsImpersonating }}
+        <div class="impersonation-banner" role="status">
+          <span><strong>Impersonating</strong> — Actions apply to this user's session.</span>
+          <form method="post" action="/admin/stop-impersonating" accept-charset="utf-8" class="nav-logout-form">
+            <input type="hidden" name="_csrfToken" value="{{ $nav.CSRFToken }}">
+            <button type="submit" class="btn btn-sm btn-danger">Stop impersonating</button>
+          </form>
+        </div>
+      {{ end }}
+      {{ if and $nav.IsAdminRoute $nav.IsSuperAdmin }}
+        <nav class="admin-subnav" aria-label="Admin sections">
+          <a class="nav-link" href="/admin">Overview</a>
+          {{ range $nav.AdminResources }}
+            <a class="nav-link" href="{{ .BaseURL }}">{{ .Label }}</a>
+          {{ end }}
+          <a class="nav-link" href="/admin/jobs">Jobs Queue</a>
+        </nav>
+      {{ end }}
       {{(flash).Render "flash"}}
-      {{ .content }}
+      {{ fetch "content" }}
     </div>
   </main>
 

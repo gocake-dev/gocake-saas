@@ -460,6 +460,12 @@ func (p *Plugin) IsSuperAdmin(ctx context.Context, userID string) (bool, error) 
 	return u.IsSuperAdmin, nil
 }
 
+// SetSuperAdminByEmail grants or revokes super-admin privileges for the user
+// matching email.
+func (p *Plugin) SetSuperAdminByEmail(ctx context.Context, email string, grant bool) error {
+	return p.users.SetSuperAdminByEmail(ctx, email, grant)
+}
+
 func (p *Plugin) conn() (*database.Connection, error) {
 	raw, err := datasource.Get(p.cfg.ConnectionName)
 	if err != nil {

@@ -41,7 +41,7 @@ func allowsMissingSalt(argv []string) bool {
 		return true
 	}
 	switch cmd {
-	case "help", "version", "inspect", "routes", "dev", "deploy", "bake", "migrations":
+	case "help", "version", "inspect", "routes", "dev", "deploy", "bake", "migrations", "admin":
 		return true
 	default:
 		return false

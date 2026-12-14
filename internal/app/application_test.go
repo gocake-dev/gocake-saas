@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html"
 	"io"
 	"io/fs"
@@ -42,6 +44,7 @@ import (
 
 	"github.com/gocake-dev/gocake-saas/internal/app"
 	"github.com/gocake-dev/gocake-saas/plugins/activity"
+	"github.com/gocake-dev/gocake-saas/plugins/admin"
 	"github.com/gocake-dev/gocake-saas/plugins/auth"
 	"github.com/gocake-dev/gocake-saas/plugins/billing"
 	"github.com/gocake-dev/gocake-saas/plugins/tenancy"
@@ -2519,4 +2522,451 @@ func readAppSSEFrame(r *bufio.Reader) (string, error) {
 			return b.String(), nil
 		}
 	}
+}
+
+func TestApplicationAdminE2EMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		testutil.SetDefaultDSN(t, dsn)
+		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
+		t.Cleanup(func() {
+			_ = routing.SetFullBaseURL("")
+		})
+
+		migApp := newTestApp(t, app.WithAppName("Admin SaaS"))
+		migOut := consoletest.NewStubOutput()
+		code, err := console.NewCommandRunner(migApp, "cake").Run(
+			context.Background(),
+			[]string{"cake", "migrations", "migrate", "--no-lock"},
+			console.NewConsoleIo(migOut, consoletest.NewStubOutput(), nil),
+		)
+		if err != nil || code != console.CodeSuccess {
+			t.Fatalf("%s: migrate code=%d err=%v out=%s", dialect, code, err, migOut.Output())
+		}
+		_ = migApp.Close()
+
+		var (
+			auditMu sync.Mutex
+			audits  []string
+		)
+		memMailer := mailer.NewMemoryTransport()
+		a := newTestApp(t,
+			app.WithAppName("Admin SaaS"),
+			app.WithMailerTransport(memMailer),
+			app.WithAdminConfig(admin.Config{
+				Audit: func(_ context.Context, _, actorID, verb, object string, _ map[string]any) error {
+					auditMu.Lock()
+					audits = append(audits, verb+":"+actorID+":"+object)
+					auditMu.Unlock()
+					return nil
+				},
+			}),
+		)
+		if a.Admin() == nil {
+			t.Fatal("expected default admin plugin mounted")
+		}
+
+		datasource.Drop("default")
+		ctx := context.Background()
+		if err := a.Bootstrap(ctx); err != nil {
+			t.Fatalf("%s: Bootstrap: %v", dialect, err)
+		}
+		if err := a.InitJobs(); err != nil {
+			t.Fatalf("%s: InitJobs: %v", dialect, err)
+		}
+		srvCfg, err := a.ServerConfig()
+		if err != nil {
+			t.Fatalf("%s: ServerConfig: %v", dialect, err)
+		}
+		srv := httptest.NewServer(cakehttp.NewServer(a, srvCfg, slog.New(slog.DiscardHandler)))
+		defer srv.Close()
+
+		newClient := func() *http.Client {
+			jar, jarErr := cookiejar.New(nil)
+			if jarErr != nil {
+				t.Fatal(jarErr)
+			}
+			return &http.Client{
+				Jar: jar,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+		}
+
+		rawConn, err := datasource.Get("default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := rawConn.(*database.Connection)
+		const base = "http://127.0.0.1"
+
+		registerVerifyLogin := func(name, email string) (*http.Client, *auth.User) {
+			t.Helper()
+			cl := newClient()
+			_, regHTML := mustGet(t, cl, srv.URL+"/auth/register")
+			mustPostForm(t, cl, srv.URL+"/auth/register", map[string]string{
+				"_csrfToken": extractInputCSRF(t, regHTML),
+				"name":       name,
+				"email":      email,
+				"password":   "super-secret-pass-123",
+			})
+			if _, jErr := jobs.RunAllPending(ctx, conn, a.JobRegistry()); jErr != nil {
+				t.Fatalf("%s: RunAllPending register %s: %v", dialect, email, jErr)
+			}
+			verifyTok := extractLinkToken(t, memMailer.Last().GetBodyText(), base+"/auth/verify?token=")
+			_, verHTML := mustGet(t, cl, srv.URL+"/auth/verify?token="+verifyTok)
+			mustPostForm(t, cl, srv.URL+"/auth/verify", map[string]string{
+				"_csrfToken": extractInputCSRF(t, verHTML),
+				"token":      verifyTok,
+			})
+			_, loginHTML := mustGet(t, cl, srv.URL+"/auth/login")
+			resp, _ := mustPostForm(t, cl, srv.URL+"/auth/login", map[string]string{
+				"_csrfToken": extractInputCSRF(t, loginHTML),
+				"email":      email,
+				"password":   "super-secret-pass-123",
+			})
+			if resp.StatusCode != http.StatusFound {
+				t.Fatalf("%s: login %s failed: %d", dialect, email, resp.StatusCode)
+			}
+			u, fErr := a.Auth().UserStore().FindByEmail(ctx, email)
+			if fErr != nil || u == nil {
+				t.Fatalf("%s: FindByEmail(%s): (%+v, %v)", dialect, email, u, fErr)
+			}
+			return cl, u
+		}
+
+		aliceClient, alice := registerVerifyLogin("Alice Admin", "alice-adm@example.com")
+		_, bob := registerVerifyLogin("Bob Regular", "bob-adm@example.com")
+		_, charlie := registerVerifyLogin("Charlie Root", "charlie-adm@example.com")
+		memMailer.Reset()
+
+		// Seed workspace and billing subscription for Admin/Workspaces & Admin/Subscriptions scaffolds.
+		ws, _, err := a.Tenancy().Store().CreateWorkspace(ctx, alice.ID, "Admin Seed Org", "admin-seed-org")
+		if err != nil {
+			t.Fatalf("%s: CreateWorkspace: %v", dialect, err)
+		}
+		seededSub := &billing.Subscription{
+			WorkspaceID:            ws.ID,
+			Provider:               "dev",
+			ProviderCustomerID:     "cus_adm_seed",
+			ProviderSubscriptionID: "sub_adm_seed",
+			PlanCode:               billing.PlanPro,
+			Status:                 billing.StatusActive,
+		}
+		if _, err := a.Billing().Store().Subscriptions().Save(ctx, seededSub); err != nil {
+			t.Fatalf("%s: save subscription: %v", dialect, err)
+		}
+
+		// Seed one dead job in gocake_jobs.
+		qi := conn.QuoteIdentifier
+		nowText := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
+		if _, err := conn.Execute(ctx, fmt.Sprintf(
+			"INSERT INTO %s (%s, %s, %s, %s, %s, %s, %s, %s, %s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			qi(jobs.DefaultTable),
+			qi("queue"), qi("kind"), qi("payload"), qi("state"),
+			qi("attempt"), qi("max_attempts"), qi("run_at"), qi("last_error"), qi("created"),
+		), "default", "admin.dead_test", "{}", "dead", 3, 3, nowText, "hard failure", nowText); err != nil {
+			t.Fatalf("%s: insert dead job: %v", dialect, err)
+		}
+		var deadJobID int64
+		rows, err := conn.Query(ctx, fmt.Sprintf("SELECT MAX(%s) FROM %s", qi("id"), qi(jobs.DefaultTable)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows.Next() {
+			_ = rows.Scan(&deadJobID)
+		}
+		_ = rows.Close()
+
+		// 1. Unauthenticated /admin redirects to /auth/login.
+		anonClient := newClient()
+		unauthResp, _ := mustGet(t, anonClient, srv.URL+"/admin")
+		if unauthResp.StatusCode != http.StatusFound || !strings.HasPrefix(unauthResp.Header.Get("Location"), base+"/auth/login") {
+			t.Fatalf("%s: unauth /admin = %d Location=%q", dialect, unauthResp.StatusCode, unauthResp.Header.Get("Location"))
+		}
+
+		// 2. Non-admin authenticated user receives 403 Forbidden across all /admin* routes.
+		_, dashHTML := mustGet(t, aliceClient, srv.URL+"/dashboard")
+		if strings.Contains(dashHTML, `href="/admin"`) {
+			t.Fatalf("%s: non-admin dashboard unexpectedly exposed /admin link", dialect)
+		}
+		aliceCSRF := extractInputCSRF(t, dashHTML)
+		for _, path := range []string{"/admin", "/admin/jobs", "/admin/users", "/admin/users/view/" + bob.ID, "/admin/workspaces", "/admin/subscriptions"} {
+			r, _ := mustGet(t, aliceClient, srv.URL+path)
+			if r.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s: regular user GET %s = %d, want 403", dialect, path, r.StatusCode)
+			}
+			if r.Header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("%s: 403 on %s missing Cache-Control: no-store (%q)", dialect, path, r.Header.Get("Cache-Control"))
+			}
+		}
+		retryDenied, _ := mustPostForm(t, aliceClient, fmt.Sprintf("%s/admin/jobs/%d/retry", srv.URL, deadJobID), map[string]string{
+			"_csrfToken": aliceCSRF,
+		})
+		if retryDenied.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: regular user POST retry = %d, want 403", dialect, retryDenied.StatusCode)
+		}
+		impDenied, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/impersonate", map[string]string{
+			"_csrfToken": aliceCSRF,
+			"user_id":    bob.ID,
+		})
+		if impDenied.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: regular user POST impersonate = %d, want 403", dialect, impDenied.StatusCode)
+		}
+
+		// 3. Grant super-admin via CLI only (`cake admin grant-super-admin`).
+		runAdminCLI := func(cliArgs ...string) {
+			t.Helper()
+			out := consoletest.NewStubOutput()
+			errOut := consoletest.NewStubOutput()
+			cio := console.NewConsoleIo(out, errOut, nil)
+			cliCode, cliErr := console.NewCommandRunner(a, "cake").Run(ctx, append([]string{"cake"}, cliArgs...), cio)
+			if cliErr != nil || cliCode != console.CodeSuccess {
+				t.Fatalf("%s: cake %s failed: code=%d err=%v out=%s errOut=%s", dialect, strings.Join(cliArgs, " "), cliCode, cliErr, out.Output(), errOut.Output())
+			}
+		}
+		runAdminCLI("admin", "grant-super-admin", alice.Email)
+		runAdminCLI("admin", "grant-super-admin", charlie.Email)
+
+		// Now Alice sees Admin nav link and gets 200 OK on all admin routes + Activity workspace nav.
+		_, dashAdminHTML := mustGet(t, aliceClient, srv.URL+"/dashboard")
+		if !strings.Contains(dashAdminHTML, `href="/admin"`) {
+			t.Fatalf("%s: expected /admin nav link for super-admin:\n%s", dialect, dashAdminHTML)
+		}
+		_, wsHTML := mustGet(t, aliceClient, srv.URL+"/w/"+ws.Slug)
+		if !strings.Contains(wsHTML, `href="/w/`+ws.Slug+`/activity"`) {
+			t.Fatalf("%s: expected workspace Activity nav link:\n%s", dialect, wsHTML)
+		}
+
+		for _, path := range []string{"/admin", "/admin/users", "/admin/workspaces", "/admin/subscriptions", "/admin/jobs"} {
+			r, body := mustGet(t, aliceClient, srv.URL+path)
+			if r.StatusCode != http.StatusOK {
+				t.Fatalf("%s: super-admin GET %s = %d body=%s", dialect, path, r.StatusCode, body)
+			}
+			if r.Header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("%s: super-admin GET %s missing Cache-Control: no-store", dialect, path)
+			}
+			csp := r.Header.Get("Content-Security-Policy")
+			nonceMatch := scriptNonceRe.FindStringSubmatch(body)
+			if len(nonceMatch) != 2 || !strings.Contains(csp, "'nonce-"+html.UnescapeString(nonceMatch[1])+"'") {
+				t.Fatalf("%s: missing matching CSP nonce on %s: csp=%q", dialect, path, csp)
+			}
+			if strings.Contains(body, "onclick=") {
+				t.Fatalf("%s: unexpected inline onclick handler on %s", dialect, path)
+			}
+		}
+
+		// 4. Scaffold CRUD & mass-assignment defense on Admin/Users.
+		editGetResp, editHTML := mustGet(t, aliceClient, srv.URL+"/admin/users/edit/"+bob.ID)
+		if editGetResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: GET /admin/users/edit = %d body=%s", dialect, editGetResp.StatusCode, editHTML)
+		}
+		if strings.Contains(editHTML, `name="is_super_admin"`) || strings.Contains(editHTML, `name="password_hash"`) || strings.Contains(editHTML, `name="email_verified_at"`) || strings.Contains(editHTML, "onclick=") {
+			t.Fatalf("%s: unsafe field or inline handler exposed on admin user edit form:\n%s", dialect, editHTML)
+		}
+		origHash := bob.PasswordHash
+		editPostResp, editPostBody := mustPostForm(t, aliceClient, srv.URL+"/admin/users/edit/"+bob.ID, map[string]string{
+			"_csrfToken":        extractInputCSRF(t, editHTML),
+			"name":              "Bob Edited",
+			"is_super_admin":    "true",
+			"password_hash":     "hacked-hash",
+			"email_verified_at": "",
+		})
+		if editPostResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: POST /admin/users/edit = %d body=%s", dialect, editPostResp.StatusCode, editPostBody)
+		}
+		reloadedBob, err := a.Auth().UserStore().FindByID(ctx, bob.ID)
+		if err != nil || reloadedBob == nil {
+			t.Fatal(err)
+		}
+		if reloadedBob.Name != "Bob Edited" || reloadedBob.IsSuperAdmin || reloadedBob.PasswordHash != origHash || !reloadedBob.IsVerified() {
+			t.Fatalf("%s: mass-assignment defense failed! bob=%+v origHash=%q", dialect, reloadedBob, origHash)
+		}
+
+		// Disallowed scaffold actions: users/add and subscriptions/edit return 403.
+		if r, _ := mustGet(t, aliceClient, srv.URL+"/admin/users/add"); r.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: GET /admin/users/add = %d, want 403", dialect, r.StatusCode)
+		}
+
+		// Workspaces scaffold edit succeeds.
+		_, wsEditHTML := mustGet(t, aliceClient, srv.URL+"/admin/workspaces/edit/"+ws.ID)
+		wsEditResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/workspaces/edit/"+ws.ID, map[string]string{
+			"_csrfToken": extractInputCSRF(t, wsEditHTML),
+			"name":       "Admin Renamed Org",
+			"slug":       ws.Slug,
+		})
+		if wsEditResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: POST /admin/workspaces/edit = %d", dialect, wsEditResp.StatusCode)
+		}
+
+		// Subscriptions scaffold displays seeded subscription and stays read-only (view=200, edit=403).
+		_, subHTML := mustGet(t, aliceClient, srv.URL+"/admin/subscriptions")
+		if !strings.Contains(subHTML, "pro") || !strings.Contains(subHTML, "active") {
+			t.Fatalf("%s: /admin/subscriptions missing seeded subscription:\n%s", dialect, subHTML)
+		}
+		if subViewResp, subViewHTML := mustGet(t, aliceClient, srv.URL+"/admin/subscriptions/view/"+seededSub.ID); subViewResp.StatusCode != http.StatusOK || !strings.Contains(subViewHTML, "sub_adm_seed") {
+			t.Fatalf("%s: GET /admin/subscriptions/view = %d body=%s", dialect, subViewResp.StatusCode, subViewHTML)
+		}
+		if subEditResp, _ := mustGet(t, aliceClient, srv.URL+"/admin/subscriptions/edit/"+seededSub.ID); subEditResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: GET /admin/subscriptions/edit = %d, want 403", dialect, subEditResp.StatusCode)
+		}
+
+		// Direct controller defense-in-depth (bypassing prefix middleware): regular user Bob fails 403 on all 3 scaffolds.
+		for _, path := range []string{"/admin/users", "/admin/workspaces", "/admin/subscriptions"} {
+			r, parseErr := a.RouteCollection().ParseRequest(cakehttp.NewServerRequest(httptest.NewRequest(http.MethodGet, path, nil)))
+			if parseErr != nil {
+				t.Fatal(parseErr)
+			}
+			directReq := cakehttp.NewServerRequest(httptest.NewRequest(http.MethodGet, path, nil)).
+				WithAttribute(routing.ParamsAttribute, r).
+				WithAttribute(routing.RoutesAttribute, a.RouteCollection()).
+				WithAttribute("identity", bob)
+			if _, dErr := a.ControllerFactory().Handle(directReq); cakehttp.ErrorStatus(dErr) != http.StatusForbidden {
+				t.Fatalf("%s: direct scaffold %s without middleware for regular user = %v, want 403", dialect, path, dErr)
+			}
+		}
+
+		// 5. Jobs Inspector & Retry Panel (including HTMX refresh header).
+		hxReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/admin/jobs", nil)
+		hxReq.Header.Set("HX-Request", "true")
+		hxResp, err := aliceClient.Do(hxReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hxBytes, _ := io.ReadAll(hxResp.Body)
+		_ = hxResp.Body.Close()
+		if hxResp.StatusCode != http.StatusOK || !strings.Contains(string(hxBytes), `id="jobs-table-wrap"`) {
+			t.Fatalf("%s: HTMX GET /admin/jobs = %d body=%s", dialect, hxResp.StatusCode, string(hxBytes))
+		}
+		_, jobsHTML := mustGet(t, aliceClient, srv.URL+"/admin/jobs")
+		if !strings.Contains(jobsHTML, "admin.dead_test") || !strings.Contains(jobsHTML, "hard failure") || !strings.Contains(jobsHTML, `hx-get="/admin/jobs"`) {
+			t.Fatalf("%s: /admin/jobs missing expected content:\n%s", dialect, jobsHTML)
+		}
+		retryResp, _ := mustPostForm(t, aliceClient, fmt.Sprintf("%s/admin/jobs/%d/retry", srv.URL, deadJobID), map[string]string{
+			"_csrfToken": extractInputCSRF(t, jobsHTML),
+		})
+		if retryResp.StatusCode != http.StatusFound || retryResp.Header.Get("Location") != base+"/admin/jobs" {
+			t.Fatalf("%s: POST retry = %d Location=%q", dialect, retryResp.StatusCode, retryResp.Header.Get("Location"))
+		}
+		var (
+			retState   string
+			retAttempt int
+			retErr     sql.NullString
+		)
+		jRows, err := conn.Query(ctx, fmt.Sprintf("SELECT %s, %s, %s FROM %s WHERE %s = ?", qi("state"), qi("attempt"), qi("last_error"), qi(jobs.DefaultTable), qi("id")), deadJobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if jRows.Next() {
+			_ = jRows.Scan(&retState, &retAttempt, &retErr)
+		}
+		_ = jRows.Close()
+		if retState != "pending" || retAttempt != 0 || retErr.Valid {
+			t.Fatalf("%s: expected retried job pending/0/NULL, got (%q, %d, %+v)", dialect, retState, retAttempt, retErr)
+		}
+
+		// 6. Impersonation Guard + Session Rotation + Stop Impersonating.
+		sessionCookieValue := func(cl *http.Client) string {
+			u, _ := url.Parse(srv.URL)
+			for _, c := range cl.Jar.Cookies(u) {
+				if c.Name == cakehttp.DefaultSessionCookie {
+					return c.Value
+				}
+			}
+			return ""
+		}
+
+		_, admIdxHTML := mustGet(t, aliceClient, srv.URL+"/admin")
+		admCSRF := extractInputCSRF(t, admIdxHTML)
+		preCookie := sessionCookieValue(aliceClient)
+
+		// Cannot impersonate super-admin Charlie (403) or self Alice (403).
+		impCharlieResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/impersonate", map[string]string{
+			"_csrfToken": admCSRF,
+			"user_id":    charlie.ID,
+		})
+		if impCharlieResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: impersonate super-admin Charlie = %d, want 403", dialect, impCharlieResp.StatusCode)
+		}
+		impSelfResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/impersonate", map[string]string{
+			"_csrfToken": admCSRF,
+			"user_id":    alice.ID,
+		})
+		if impSelfResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: impersonate self Alice = %d, want 403", dialect, impSelfResp.StatusCode)
+		}
+
+		// Impersonate Bob -> redirects to /dashboard + rotates session cookie + shows banner.
+		impBobResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/impersonate", map[string]string{
+			"_csrfToken": admCSRF,
+			"user_id":    bob.ID,
+		})
+		if impBobResp.StatusCode != http.StatusFound || impBobResp.Header.Get("Location") != base+"/dashboard" {
+			t.Fatalf("%s: impersonate Bob = %d Location=%q", dialect, impBobResp.StatusCode, impBobResp.Header.Get("Location"))
+		}
+		impCookie := sessionCookieValue(aliceClient)
+		if impCookie == "" || impCookie == preCookie {
+			t.Fatalf("%s: session cookie did not rotate on impersonate: pre=%q imp=%q", dialect, preCookie, impCookie)
+		}
+
+		// While impersonating Bob: sees impersonation banner on /dashboard, NO /admin nav link, and /admin/users returns 403!
+		_, bobDashHTML := mustGet(t, aliceClient, srv.URL+"/dashboard")
+		if !strings.Contains(bobDashHTML, "/admin/stop-impersonating") || !strings.Contains(bobDashHTML, "Stop impersonating") {
+			t.Fatalf("%s: missing impersonation stop banner on dashboard:\n%s", dialect, bobDashHTML)
+		}
+		if strings.Contains(bobDashHTML, `href="/admin"`) {
+			t.Fatalf("%s: impersonating session must not show Admin link", dialect)
+		}
+		if r, _ := mustGet(t, aliceClient, srv.URL+"/admin/users"); r.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: impersonating GET /admin/users = %d, want 403", dialect, r.StatusCode)
+		}
+
+		// Stop impersonating -> rotates cookie again -> returns to /admin -> /admin/users is 200 OK again!
+		stopResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/stop-impersonating", map[string]string{
+			"_csrfToken": extractInputCSRF(t, bobDashHTML),
+		})
+		if stopResp.StatusCode != http.StatusFound || stopResp.Header.Get("Location") != base+"/admin" {
+			t.Fatalf("%s: POST /admin/stop-impersonating = %d Location=%q", dialect, stopResp.StatusCode, stopResp.Header.Get("Location"))
+		}
+		restoredCookie := sessionCookieValue(aliceClient)
+		if restoredCookie == "" || restoredCookie == impCookie {
+			t.Fatalf("%s: session cookie did not rotate on stop-impersonating", dialect)
+		}
+		if r, _ := mustGet(t, aliceClient, srv.URL+"/admin/users"); r.StatusCode != http.StatusOK {
+			t.Fatalf("%s: restored Alice GET /admin/users = %d, want 200", dialect, r.StatusCode)
+		}
+
+		// Revoke guard: if Alice's super-admin is revoked while impersonating Bob,
+		// POST /admin/stop-impersonating fails closed with 403 Forbidden.
+		_, admIdxHTML2 := mustGet(t, aliceClient, srv.URL+"/admin")
+		impBobResp2, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/impersonate", map[string]string{
+			"_csrfToken": extractInputCSRF(t, admIdxHTML2),
+			"user_id":    bob.ID,
+		})
+		if impBobResp2.StatusCode != http.StatusFound {
+			t.Fatalf("%s: second impersonate Bob = %d", dialect, impBobResp2.StatusCode)
+		}
+		_, bobDashHTML2 := mustGet(t, aliceClient, srv.URL+"/dashboard")
+		runAdminCLI("admin", "revoke-super-admin", alice.Email)
+		stopRevokedResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/stop-impersonating", map[string]string{
+			"_csrfToken": extractInputCSRF(t, bobDashHTML2),
+		})
+		if stopRevokedResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: revoked impersonator POST /admin/stop-impersonating = %d, want 403", dialect, stopRevokedResp.StatusCode)
+		}
+		if r, _ := mustGet(t, aliceClient, srv.URL+"/admin"); r.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: revoked Alice GET /admin = %d, want 403", dialect, r.StatusCode)
+		}
+
+		auditMu.Lock()
+		gotAudits := append([]string(nil), audits...)
+		auditMu.Unlock()
+		joinedAudits := strings.Join(gotAudits, "\n")
+		for _, want := range []string{"admin.super_admin_granted", "admin.job_retried", "admin.impersonate_started", "admin.impersonate_stopped", "admin.super_admin_revoked"} {
+			if !strings.Contains(joinedAudits, want) {
+				t.Fatalf("%s: missing audit %q in %v", dialect, want, gotAudits)
+			}
+		}
+	})
 }
