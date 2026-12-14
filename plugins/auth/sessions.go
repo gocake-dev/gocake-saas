@@ -21,13 +21,15 @@ import (
 const UserSessionTable = "user_sessions"
 
 const (
-	sqlReadSession          = "SELECT data, expires_at FROM user_sessions WHERE id = ?"
-	sqlUpdateSession        = "UPDATE user_sessions SET user_id = ?, data = ?, expires_at = ? WHERE id = ?"
-	sqlCheckSessionExists   = "SELECT 1 FROM user_sessions WHERE id = ?"
-	sqlInsertSession        = "INSERT INTO user_sessions (id, user_id, data, expires_at) VALUES (?, ?, ?, ?)"
-	sqlDeleteSession        = "DELETE FROM user_sessions WHERE id = ?"
-	sqlDeleteExpiredSession = "DELETE FROM user_sessions WHERE expires_at < ?"
-	sqlDeleteUserSessions   = "DELETE FROM user_sessions WHERE user_id = ?"
+	sqlReadSession             = "SELECT data, expires_at FROM user_sessions WHERE id = ?"
+	sqlUpdateSession           = "UPDATE user_sessions SET user_id = ?, data = ?, expires_at = ? WHERE id = ?"
+	sqlCheckSessionExists      = "SELECT 1 FROM user_sessions WHERE id = ?"
+	sqlInsertSession           = "INSERT INTO user_sessions (id, user_id, data, expires_at) VALUES (?, ?, ?, ?)"
+	sqlUpsertSessionOnConflict = "INSERT INTO user_sessions (id, user_id, data, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id, data = excluded.data, expires_at = excluded.expires_at"
+	sqlUpsertSessionMySQL      = "INSERT INTO user_sessions (id, user_id, data, expires_at) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE user_id = ?, data = ?, expires_at = ?"
+	sqlDeleteSession           = "DELETE FROM user_sessions WHERE id = ?"
+	sqlDeleteExpiredSession    = "DELETE FROM user_sessions WHERE expires_at < ?"
+	sqlDeleteUserSessions      = "DELETE FROM user_sessions WHERE user_id = ?"
 )
 
 // UserSessionOption configures a UserSessionHandler.
@@ -208,26 +210,25 @@ func (h *UserSessionHandler) Write(ctx context.Context, id string, data []byte, 
 	payload := string(data)
 
 	return retrySQLiteBusy(ctx, conn, func() error {
-		res, eErr := conn.Execute(ctx, sqlUpdateSession, userIDArg, payload, expiresAt, id)
-		if eErr != nil {
+		if w.Loaded {
+			_, eErr := conn.Execute(ctx, sqlUpdateSession, userIDArg, payload, expiresAt, id)
 			return eErr
 		}
-		if w.Loaded {
-			return nil
-		}
-		if n, aErr := res.RowsAffected(); aErr == nil && n > 0 {
-			return nil
-		}
-		exists, cErr := sessionRowExists(ctx, conn, id)
-		if cErr != nil {
-			return cErr
-		}
-		if exists {
-			return nil
-		}
+		return upsertUnloadedSession(ctx, conn, id, userIDArg, payload, expiresAt)
+	})
+}
+
+func upsertUnloadedSession(ctx context.Context, conn *database.Connection, id string, userIDArg any, payload string, expiresAt int64) error {
+	switch conn.Driver().Name() {
+	case "Sqlite", "Postgres":
+		_, err := conn.Execute(ctx, sqlUpsertSessionOnConflict, id, userIDArg, payload, expiresAt)
+		return err
+	case "Mysql":
+		_, err := conn.Execute(ctx, sqlUpsertSessionMySQL, id, userIDArg, payload, expiresAt, userIDArg, payload, expiresAt)
+		return err
+	default:
 		_, iErr := conn.Execute(ctx, sqlInsertSession, id, userIDArg, payload, expiresAt)
 		if iErr != nil {
-			// Handle concurrent insert race for the same id cleanly.
 			if existsNow, checkErr := sessionRowExists(ctx, conn, id); checkErr == nil && existsNow {
 				_, uErr := conn.Execute(ctx, sqlUpdateSession, userIDArg, payload, expiresAt, id)
 				return uErr
@@ -235,7 +236,7 @@ func (h *UserSessionHandler) Write(ctx context.Context, id string, data []byte, 
 			return iErr
 		}
 		return nil
-	})
+	}
 }
 
 // Destroy deletes the session row for id.

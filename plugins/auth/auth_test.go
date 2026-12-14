@@ -473,19 +473,48 @@ func TestAuthHTTPFlows3DB(t *testing.T) {
 		mem.AssertSentTo(t, "alice@example.com")
 		verifyTok := extractQueryToken(t, mem.Last().GetBodyText(), "https://auth.example.test/auth/verify?token=")
 
-		// 3. Confirm email verification link sets email_verified_at.
-		verifyResp, _ := doRequest(t, browserA, http.MethodGet, srv.URL+"/auth/verify?token="+url.QueryEscape(verifyTok), nil, "")
+		// 3. GET /auth/verify?token=... renders confirmation form with no-store without consuming token;
+		// POST /auth/verify consumes token and verifies user.
+		verifyPageResp, verifyPageBody := doRequest(t, browserA, http.MethodGet, srv.URL+"/auth/verify?token="+url.QueryEscape(verifyTok), nil, "")
+		if verifyPageResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: GET /auth/verify = %d body=%s", dialect, verifyPageResp.StatusCode, verifyPageBody)
+		}
+		if cc := verifyPageResp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: GET /auth/verify Cache-Control = %q, want no-store", dialect, cc)
+		}
+		if !strings.Contains(verifyPageBody, `action="/auth/verify"`) ||
+			!strings.Contains(verifyPageBody, `Confirm email address`) ||
+			!strings.Contains(verifyPageBody, verifyTok) {
+			t.Fatalf("%s: unexpected GET /auth/verify confirmation form:\n%s", dialect, verifyPageBody)
+		}
+		alicePreConfirm, err := plug.UserStore().FindByID(ctx, alice.ID)
+		if err != nil || alicePreConfirm.IsVerified() {
+			t.Fatalf("%s: GET /auth/verify must not verify user! user=%+v err=%v", dialect, alicePreConfirm, err)
+		}
+
+		verifyCSRF := extractCSRF(t, verifyPageBody)
+		verifyResp, _ := doPostForm(t, browserA, srv.URL+"/auth/verify", url.Values{
+			"_csrfToken": {verifyCSRF},
+			"token":      {verifyTok},
+		})
 		if verifyResp.StatusCode != http.StatusFound || verifyResp.Header.Get("Location") != "/auth/login" {
-			t.Fatalf("%s: GET /auth/verify = %d Location=%q", dialect, verifyResp.StatusCode, verifyResp.Header.Get("Location"))
+			t.Fatalf("%s: POST /auth/verify = %d Location=%q", dialect, verifyResp.StatusCode, verifyResp.Header.Get("Location"))
+		}
+		if cc := verifyResp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: POST /auth/verify Cache-Control = %q, want no-store", dialect, cc)
 		}
 		aliceVerified, err := plug.UserStore().FindByID(ctx, alice.ID)
 		if err != nil || !aliceVerified.IsVerified() {
 			t.Fatalf("%s: expected email_verified_at set, got %+v err=%v", dialect, aliceVerified, err)
 		}
-		// Replay verification link fails.
-		replayResp, _ := doRequest(t, browserA, http.MethodGet, srv.URL+"/auth/verify?token="+url.QueryEscape(verifyTok), nil, "")
+		// Replay verification token via POST fails.
+		replayCSRF := fetchCSRF(t, browserA, srv.URL+"/auth/verify")
+		replayResp, _ := doPostForm(t, browserA, srv.URL+"/auth/verify", url.Values{
+			"_csrfToken": {replayCSRF},
+			"token":      {verifyTok},
+		})
 		if replayResp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("%s: replay /auth/verify = %d, want 400", dialect, replayResp.StatusCode)
+			t.Fatalf("%s: replay POST /auth/verify = %d, want 400", dialect, replayResp.StatusCode)
 		}
 
 		// 4. Login wrong password fails -> right password regenerates session ID & blocks open redirects.
@@ -624,16 +653,24 @@ func TestAuthHTTPFlows3DB(t *testing.T) {
 				dialect, rExist.StatusCode, rExist.Header.Get("Location"), rMissing.StatusCode, rMissing.Header.Get("Location"))
 		}
 
+		mem.AssertNotSent(t)
 		processed, err = jobs.RunAllPending(ctx, conn, reg)
-		if err != nil || processed != 1 {
-			t.Fatalf("%s: RunAllPending reset = (%d, %v), want (1, nil)", dialect, processed, err)
+		if err != nil || processed != 3 {
+			t.Fatalf("%s: RunAllPending reset = (%d, %v), want (3, nil)", dialect, processed, err)
 		}
 		mem.AssertCount(t, 1)
 		mem.AssertSentTo(t, "alice@example.com")
 		resetTok := extractQueryToken(t, mem.Last().GetBodyText(), "https://auth.example.test/auth/reset-password?token=")
 
-		// Short password and invalid token rejected cleanly without consuming valid token.
-		resetPageCSRF := fetchCSRF(t, anonResetClient, srv.URL+"/auth/reset-password?token="+url.QueryEscape(resetTok))
+		// Short password and invalid token rejected cleanly without consuming valid token, with Cache-Control: no-store.
+		resetGetResp, resetGetBody := doRequest(t, anonResetClient, http.MethodGet, srv.URL+"/auth/reset-password?token="+url.QueryEscape(resetTok), nil, "")
+		if resetGetResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: GET /auth/reset-password = %d", dialect, resetGetResp.StatusCode)
+		}
+		if cc := resetGetResp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: GET /auth/reset-password Cache-Control = %q, want no-store", dialect, cc)
+		}
+		resetPageCSRF := extractCSRF(t, resetGetBody)
 		badResetTok, _ := doPostForm(t, anonResetClient, srv.URL+"/auth/reset-password", url.Values{
 			"_csrfToken": {resetPageCSRF},
 			"token":      {"not-a-valid-reset-token"},
@@ -641,6 +678,9 @@ func TestAuthHTTPFlows3DB(t *testing.T) {
 		})
 		if badResetTok.StatusCode != http.StatusBadRequest {
 			t.Fatalf("%s: invalid reset token = %d, want 400", dialect, badResetTok.StatusCode)
+		}
+		if cc := badResetTok.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: POST /auth/reset-password Cache-Control = %q, want no-store", dialect, cc)
 		}
 		shortResp, _ := doPostForm(t, anonResetClient, srv.URL+"/auth/reset-password", url.Values{
 			"_csrfToken": {resetPageCSRF},
@@ -659,6 +699,9 @@ func TestAuthHTTPFlows3DB(t *testing.T) {
 		})
 		if resetOK.StatusCode != http.StatusFound || resetOK.Header.Get("Location") != "/auth/login" {
 			t.Fatalf("%s: complete password reset = %d Location=%q", dialect, resetOK.StatusCode, resetOK.Header.Get("Location"))
+		}
+		if cc := resetOK.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: POST /auth/reset-password success Cache-Control = %q, want no-store", dialect, cc)
 		}
 
 		// BOTH Browser A and Browser B sessions for Alice MUST be invalidated immediately; Browser C (Bob) stays logged in!
@@ -691,6 +734,431 @@ func TestAuthHTTPFlows3DB(t *testing.T) {
 		auditMu.Unlock()
 		if gotAudit == 0 {
 			t.Fatalf("%s: expected non-zero audit events", dialect)
+		}
+	})
+}
+
+func TestRegisterDuplicateEmailAntiEnumeration3DB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		mem := mailer.NewMemoryTransport()
+		plug, conn, reg, srv := setupStandaloneAuthEnv(t, dsn, mem, nil)
+
+		// Malformed registration input still returns 422 before account lookup.
+		badClient := newNoRedirectClient(t)
+		badCSRF := fetchCSRF(t, badClient, srv.URL+"/auth/register")
+		badResp, _ := doPostForm(t, badClient, srv.URL+"/auth/register", url.Values{
+			"_csrfToken": {badCSRF},
+			"name":       {""},
+			"email":      {"not-an-email"},
+			"password":   {"short"},
+		})
+		if badResp.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("%s: malformed register = %d, want 422", dialect, badResp.StatusCode)
+		}
+
+		// 1. Fresh registration returns neutral redirect + flash.
+		freshClient := newNoRedirectClient(t)
+		freshCSRF := fetchCSRF(t, freshClient, srv.URL+"/auth/register")
+		freshResp, _ := doPostForm(t, freshClient, srv.URL+"/auth/register", url.Values{
+			"_csrfToken": {freshCSRF},
+			"name":       {"Alice"},
+			"email":      {"alice@example.com"},
+			"password":   {"initial-pass-123"},
+		})
+		_, freshLoginBody := doRequest(t, freshClient, http.MethodGet, srv.URL+"/auth/login", nil, "")
+		if freshResp.StatusCode != http.StatusFound || freshResp.Header.Get("Location") != "/auth/login" {
+			t.Fatalf("%s: fresh register = (%d, %q), want (302, /auth/login)", dialect, freshResp.StatusCode, freshResp.Header.Get("Location"))
+		}
+		if !strings.Contains(freshLoginBody, "If your details are valid, check your email for next steps.") {
+			t.Fatalf("%s: missing neutral flash on fresh register:\n%s", dialect, freshLoginBody)
+		}
+		if processed, err := jobs.RunAllPending(ctx, conn, reg); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending fresh register = (%d, %v)", dialect, processed, err)
+		}
+		mem.AssertCount(t, 1)
+		mem.AssertSentTo(t, "alice@example.com")
+		mem.Reset()
+
+		// 2. Duplicate registration returns the EXACT same HTTP status, Location, and flash HTML,
+		// queues an informational notice email, and leaves existing user & password intact.
+		dupClient := newNoRedirectClient(t)
+		dupCSRF := fetchCSRF(t, dupClient, srv.URL+"/auth/register")
+		dupResp, _ := doPostForm(t, dupClient, srv.URL+"/auth/register", url.Values{
+			"_csrfToken": {dupCSRF},
+			"name":       {"Attacker Override"},
+			"email":      {"  ALICE@Example.COM "},
+			"password":   {"attacker-override-999"},
+		})
+		_, dupLoginBody := doRequest(t, dupClient, http.MethodGet, srv.URL+"/auth/login", nil, "")
+
+		if dupResp.StatusCode != freshResp.StatusCode || dupResp.Header.Get("Location") != freshResp.Header.Get("Location") {
+			t.Fatalf("%s: duplicate register differs in status/location: dup=(%d,%q) fresh=(%d,%q)",
+				dialect, dupResp.StatusCode, dupResp.Header.Get("Location"), freshResp.StatusCode, freshResp.Header.Get("Location"))
+		}
+		if !strings.Contains(dupLoginBody, "If your details are valid, check your email for next steps.") {
+			t.Fatalf("%s: duplicate register missing neutral flash:\n%s", dialect, dupLoginBody)
+		}
+		if strings.Contains(dupLoginBody, "already exists") {
+			t.Fatalf("%s: duplicate register leaked account existence in flash:\n%s", dialect, dupLoginBody)
+		}
+
+		mem.AssertNotSent(t)
+		processed, err := jobs.RunAllPending(ctx, conn, reg)
+		if err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending duplicate notice = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+		mem.AssertCount(t, 1)
+		mem.AssertSentTo(t, "alice@example.com")
+		noticeBody := mem.Last().GetBodyText()
+		if !strings.Contains(noticeBody, "Someone tried to register") || !strings.Contains(noticeBody, "/auth/login") || !strings.Contains(noticeBody, "/auth/forgot-password") {
+			t.Fatalf("%s: unexpected duplicate notice email body: %q", dialect, noticeBody)
+		}
+		if strings.Contains(noticeBody, "/auth/verify?token=") {
+			t.Fatalf("%s: duplicate notice email must not contain verify token: %q", dialect, noticeBody)
+		}
+
+		// No duplicate row created; existing user's name and password remain unchanged.
+		var userCount int
+		rows, err := conn.Query(ctx, "SELECT COUNT(*) FROM users WHERE email = ?", "alice@example.com")
+		if err != nil {
+			t.Fatalf("%s: count users: %v", dialect, err)
+		}
+		if rows.Next() {
+			if err := rows.Scan(&userCount); err != nil {
+				_ = rows.Close()
+				t.Fatal(err)
+			}
+		}
+		_ = rows.Close()
+		if userCount != 1 {
+			t.Fatalf("%s: user count = %d, want 1", dialect, userCount)
+		}
+		alice, err := plug.UserStore().FindByEmail(ctx, "alice@example.com")
+		if err != nil || alice == nil || alice.Name != "Alice" {
+			t.Fatalf("%s: existing user modified: %+v err=%v", dialect, alice, err)
+		}
+
+		attackerLoginClient := newNoRedirectClient(t)
+		attackerCSRF := fetchCSRF(t, attackerLoginClient, srv.URL+"/auth/login")
+		badLogin, _ := doPostForm(t, attackerLoginClient, srv.URL+"/auth/login", url.Values{
+			"_csrfToken": {attackerCSRF},
+			"email":      {"alice@example.com"},
+			"password":   {"attacker-override-999"},
+		})
+		if badLogin.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s: attacker password login = %d, want 401", dialect, badLogin.StatusCode)
+		}
+		loginAs(t, newNoRedirectClient(t), srv.URL, "alice@example.com", "initial-pass-123")
+	})
+}
+
+func TestVerifyEmailRequiresPostAndAuditsTokenUserID3DB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		mem := mailer.NewMemoryTransport()
+
+		type auditRecord struct {
+			actorID string
+			verb    string
+			object  string
+			ctxUID  string
+		}
+		var (
+			mu      sync.Mutex
+			records []auditRecord
+		)
+		auditFn := func(aCtx context.Context, _, actorID, verb, object string, _ map[string]any) error {
+			mu.Lock()
+			ctxUID, _ := auth.CurrentUserID(aCtx)
+			records = append(records, auditRecord{
+				actorID: actorID,
+				verb:    verb,
+				object:  object,
+				ctxUID:  ctxUID,
+			})
+			mu.Unlock()
+			return nil
+		}
+
+		plug, conn, reg, srv := setupStandaloneAuthEnv(t, dsn, mem, auditFn)
+
+		// Register Alice via HTTP to issue Alice's verification token.
+		clientAlice := newNoRedirectClient(t)
+		regCSRF := fetchCSRF(t, clientAlice, srv.URL+"/auth/register")
+		regResp, _ := doPostForm(t, clientAlice, srv.URL+"/auth/register", url.Values{
+			"_csrfToken": {regCSRF},
+			"name":       {"Alice"},
+			"email":      {"alice@example.com"},
+			"password":   {"alice-pass-1234"},
+		})
+		if regResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: register alice = %d", dialect, regResp.StatusCode)
+		}
+		if processed, err := jobs.RunAllPending(ctx, conn, reg); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending alice verify = (%d, %v)", dialect, processed, err)
+		}
+		aliceVerifyTok := extractQueryToken(t, mem.Last().GetBodyText(), "https://auth.example.test/auth/verify?token=")
+		alice, err := plug.UserStore().FindByEmail(ctx, "alice@example.com")
+		if err != nil || alice == nil {
+			t.Fatalf("%s: find alice: (%+v, %v)", dialect, alice, err)
+		}
+
+		// Register and sign in as Bob in a separate browser.
+		bob, _, bobErr := plug.UserStore().Register(ctx, map[string]any{
+			"email":    "bob@example.com",
+			"name":     "Bob",
+			"password": "bob-pass-12345",
+		})
+		if bobErr != nil {
+			t.Fatalf("%s: register bob: %v", dialect, bobErr)
+		}
+		browserBob := newNoRedirectClient(t)
+		loginAs(t, browserBob, srv.URL, "bob@example.com", "bob-pass-12345")
+
+		// Bob fetches GET /auth/verify?token=<aliceTok>: MUST NOT consume token or verify Alice.
+		getResp, getBody := doRequest(t, browserBob, http.MethodGet, srv.URL+"/auth/verify?token="+url.QueryEscape(aliceVerifyTok), nil, "")
+		if getResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: GET /auth/verify = %d", dialect, getResp.StatusCode)
+		}
+		if cc := getResp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: GET /auth/verify Cache-Control = %q, want no-store", dialect, cc)
+		}
+		aliceMid, err := plug.UserStore().FindByID(ctx, alice.ID)
+		if err != nil || aliceMid.IsVerified() {
+			t.Fatalf("%s: GET /auth/verify mutated Alice verified state: %+v err=%v", dialect, aliceMid, err)
+		}
+
+		// Bob submits POST /auth/verify with Alice's token -> Alice is verified and audit records Alice's ID (NOT Bob's).
+		bobCSRF := extractCSRF(t, getBody)
+		postResp, _ := doPostForm(t, browserBob, srv.URL+"/auth/verify", url.Values{
+			"_csrfToken": {bobCSRF},
+			"token":      {aliceVerifyTok},
+		})
+		if postResp.StatusCode != http.StatusFound || postResp.Header.Get("Location") != "/dashboard" {
+			t.Fatalf("%s: POST /auth/verify = %d Location=%q", dialect, postResp.StatusCode, postResp.Header.Get("Location"))
+		}
+		if cc := postResp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: POST /auth/verify Cache-Control = %q, want no-store", dialect, cc)
+		}
+
+		aliceAfter, err := plug.UserStore().FindByID(ctx, alice.ID)
+		if err != nil || !aliceAfter.IsVerified() {
+			t.Fatalf("%s: expected Alice verified after POST, got %+v err=%v", dialect, aliceAfter, err)
+		}
+		bobAfter, err := plug.UserStore().FindByID(ctx, bob.ID)
+		if err != nil || bobAfter.IsVerified() {
+			t.Fatalf("%s: expected Bob to remain unverified, got %+v err=%v", dialect, bobAfter, err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		var verifyAudit *auditRecord
+		for i := range records {
+			if records[i].verb == "auth.verify_email" {
+				verifyAudit = &records[i]
+			}
+		}
+		if verifyAudit == nil {
+			t.Fatalf("%s: expected auth.verify_email audit record, got %+v", dialect, records)
+		}
+		if verifyAudit.actorID != alice.ID || verifyAudit.object != "user:"+alice.ID || verifyAudit.ctxUID != alice.ID {
+			t.Fatalf("%s: verify audit recorded wrong identity: got %+v, want actor=%q object=%q (bob=%q)",
+				dialect, *verifyAudit, alice.ID, "user:"+alice.ID, bob.ID)
+		}
+	})
+}
+
+func TestForgotPasswordAsyncJobAndNilQueueFallback(t *testing.T) {
+	ctx := context.Background()
+	dsn := testutil.NewDB(t, testutil.DialectSQLite)
+
+	// Part A: With RegisterJobs called, POST /auth/forgot-password enqueues auth.request_password_reset jobs.
+	mem := mailer.NewMemoryTransport()
+	plug, conn, reg, srv := setupStandaloneAuthEnv(t, dsn, mem, nil)
+	if !reg.Has(auth.PasswordResetRequestJobKind) {
+		t.Fatalf("expected %s registered in jobs registry", auth.PasswordResetRequestJobKind)
+	}
+	if _, _, err := plug.UserStore().Register(ctx, map[string]any{
+		"email":    "alice@example.com",
+		"name":     "Alice",
+		"password": "alice-password-123",
+	}); err != nil {
+		t.Fatalf("register alice: %v", err)
+	}
+
+	cl := newNoRedirectClient(t)
+	csrf := fetchCSRF(t, cl, srv.URL+"/auth/forgot-password")
+	for _, email := range []string{"alice@example.com", "unknown@example.com"} {
+		resp, _ := doPostForm(t, cl, srv.URL+"/auth/forgot-password", url.Values{
+			"_csrfToken": {csrf},
+			"email":      {email},
+		})
+		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/auth/login" {
+			t.Fatalf("forgot-password(%s) = %d Location=%q", email, resp.StatusCode, resp.Header.Get("Location"))
+		}
+	}
+
+	// No emails sent synchronously during HTTP request; two request jobs queued in DB.
+	mem.AssertNotSent(t)
+	var pendingResetJobs int
+	rows, err := conn.Query(ctx, "SELECT COUNT(*) FROM gocake_jobs WHERE kind = ? AND state = ?", auth.PasswordResetRequestJobKind, jobs.StatePending)
+	if err != nil {
+		t.Fatalf("query pending reset jobs: %v", err)
+	}
+	if rows.Next() {
+		if err := rows.Scan(&pendingResetJobs); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = rows.Close()
+	if pendingResetJobs != 2 {
+		t.Fatalf("pending %s jobs = %d, want 2", auth.PasswordResetRequestJobKind, pendingResetJobs)
+	}
+
+	processed, err := jobs.RunAllPending(ctx, conn, reg)
+	if err != nil || processed != 3 {
+		t.Fatalf("RunAllPending = (%d, %v), want (3, nil)", processed, err)
+	}
+	mem.AssertCount(t, 1)
+	mem.AssertSentTo(t, "alice@example.com")
+
+	// Part B: Synthetic unit configuration without RegisterJobs / jobQueue falls back to direct execution.
+	memDirect := mailer.NewMemoryTransport()
+	useJobsFalse := false
+	directPlug := auth.New(auth.Config{
+		Logger:    slog.New(slog.DiscardHandler),
+		Transport: memDirect,
+		BaseURL:   "https://auth.example.test",
+		UseJobs:   &useJobsFalse,
+	})
+	tmpl := view.NewTemplates(fstest.MapFS{
+		"layout/default.html":      &fstest.MapFile{Data: []byte(`{{(flash).Render "flash"}}{{fetch "content"}}`)},
+		"layout/error.html":        &fstest.MapFile{Data: []byte(`{{fetch "content"}}`)},
+		"element/flash/info.html":  &fstest.MapFile{Data: []byte(`{{.message}}`)},
+		"element/flash/error.html": &fstest.MapFile{Data: []byte(`{{.message}}`)},
+	}, false)
+	name, plugFS := directPlug.Templates()
+	tmpl.AddPluginTemplates(name, plugFS)
+	factories := controller.NewFactory().SetTemplates(tmpl)
+	directPlug.RegisterControllers(factories)
+	routes := routing.NewRouteCollection()
+	directPlug.Routes(routing.NewRouteBuilder(routes, "/", nil))
+	directApp := &standaloneAuthApp{
+		base:   cakehttp.NewBaseApplication("", nil, factories),
+		routes: routes,
+		tmpl:   tmpl,
+		plug:   directPlug,
+	}
+	directSrv := httptest.NewServer(cakehttp.NewServer(directApp, cakehttp.ServerConfig{
+		Session: cakehttp.SessionConfig{Handler: directPlug.SessionHandler()},
+	}, slog.New(slog.DiscardHandler)))
+	defer directSrv.Close()
+
+	directClient := newNoRedirectClient(t)
+	directCSRF := fetchCSRF(t, directClient, directSrv.URL+"/auth/forgot-password")
+	directResp, _ := doPostForm(t, directClient, directSrv.URL+"/auth/forgot-password", url.Values{
+		"_csrfToken": {directCSRF},
+		"email":      {"alice@example.com"},
+	})
+	if directResp.StatusCode != http.StatusFound || directResp.Header.Get("Location") != "/auth/login" {
+		t.Fatalf("direct fallback forgot-password = %d Location=%q", directResp.StatusCode, directResp.Header.Get("Location"))
+	}
+	memDirect.AssertCount(t, 1)
+	memDirect.AssertSentTo(t, "alice@example.com")
+}
+
+func TestSessionCleanupJobAndHourlyCronSchedule3DB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		conn := configureDefaultConn(t, dsn)
+		src := migrations.NewSource()
+		jobs.RegisterMigrations(src)
+		auth.RegisterMigrations(src)
+		migrateTestDB(t, ctx, conn, src)
+
+		now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+		var mu sync.Mutex
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			mu.Lock()
+			defer mu.Unlock()
+			now = now.Add(d)
+		}
+
+		plug := auth.New(auth.Config{
+			Logger:         slog.New(slog.DiscardHandler),
+			SessionTimeout: 10 * time.Minute,
+			Now:            clock,
+		})
+		queue := jobs.NewQueue(conn)
+		reg := jobs.NewRegistry()
+		sched := jobs.NewScheduler(conn, queue)
+		if err := plug.RegisterJobs(queue, reg, sched); err != nil {
+			t.Fatalf("%s: RegisterJobs: %v", dialect, err)
+		}
+
+		if !reg.Has(auth.SessionCleanupJobKind) {
+			t.Fatalf("%s: expected %s registered", dialect, auth.SessionCleanupJobKind)
+		}
+
+		cronByName := map[string]jobs.CronJobInfo{}
+		for _, cj := range sched.Jobs() {
+			cronByName[cj.Name] = cj
+		}
+		for _, want := range []struct {
+			name string
+			kind string
+		}{
+			{"auth.prune_tokens", authentication.TokenCleanupJobKind},
+			{"auth.prune_sessions", auth.SessionCleanupJobKind},
+		} {
+			got, ok := cronByName[want.name]
+			if !ok || got.Expr != "0 * * * *" || got.Kind != want.kind {
+				t.Fatalf("%s: cron job %q = (%+v, ok=%v), want expr=0 * * * * kind=%q", dialect, want.name, got, ok, want.kind)
+			}
+		}
+
+		h := plug.SessionHandler()
+		if err := h.Write(ctx, "sess-expired", []byte(`{"Auth":"u1"}`), cakehttp.SessionWrite{}); err != nil {
+			t.Fatalf("%s: write expired session: %v", dialect, err)
+		}
+		advance(15 * time.Minute)
+		if err := h.Write(ctx, "sess-active", []byte(`{"Auth":"u2"}`), cakehttp.SessionWrite{}); err != nil {
+			t.Fatalf("%s: write active session: %v", dialect, err)
+		}
+
+		if _, err := queue.Enqueue(ctx, auth.SessionCleanupJobKind, struct{}{}); err != nil {
+			t.Fatalf("%s: enqueue %s: %v", dialect, auth.SessionCleanupJobKind, err)
+		}
+		processed, err := jobs.RunAllPending(ctx, conn, reg)
+		if err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending session cleanup = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+
+		var expiredRows int
+		rows, err := conn.Query(ctx, "SELECT COUNT(*) FROM user_sessions WHERE id = ?", "sess-expired")
+		if err != nil {
+			t.Fatalf("%s: count expired sessions: %v", dialect, err)
+		}
+		if rows.Next() {
+			if err := rows.Scan(&expiredRows); err != nil {
+				_ = rows.Close()
+				t.Fatal(err)
+			}
+		}
+		_ = rows.Close()
+		if expiredRows != 0 {
+			t.Fatalf("%s: expected expired session row deleted, found %d", dialect, expiredRows)
+		}
+
+		if _, found, err := h.Read(ctx, "sess-active"); err != nil || !found {
+			t.Fatalf("%s: active session should remain readable: found=%v err=%v", dialect, found, err)
 		}
 	})
 }

@@ -26,6 +26,9 @@ const (
 // ErrEmailTaken is returned when registering with an already registered email.
 var ErrEmailTaken = errors.New("auth: email address is already registered")
 
+// ErrEmailAlreadyExists is an alias for ErrEmailTaken.
+var ErrEmailAlreadyExists = ErrEmailTaken
+
 // User represents an authenticated user account persisted in the users table.
 type User struct {
 	orm.Entity
@@ -247,6 +250,11 @@ func (s *UserStore) Register(ctx context.Context, data map[string]any) (*User, m
 		return nil, errs, nil
 	}
 
+	hash, err := s.hasher.Hash(password)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	existing, err := s.FindByEmail(ctx, email)
 	if err != nil {
 		return nil, nil, err
@@ -256,20 +264,10 @@ func (s *UserStore) Register(ctx context.Context, data map[string]any) (*User, m
 		return nil, errs, ErrEmailTaken
 	}
 
-	// Marshal through ORM access rules so privileged columns are never writable
-	// from user-supplied maps, then enforce system invariants explicitly.
 	u, err := s.table.NewEntity(ctx, map[string]any{
-		"email":             email,
-		"name":              name,
-		"is_super_admin":    data["is_super_admin"],
-		"email_verified_at": data["email_verified_at"],
-		"id":                data["id"],
-		"password_hash":     data["password_hash"],
+		"email": email,
+		"name":  name,
 	})
-	if err != nil {
-		return nil, nil, err
-	}
-	hash, err := s.hasher.Hash(password)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -1030,6 +1030,18 @@ func TestApplicationAuthE2EMultiDB(t *testing.T) {
 			_ = routing.SetFullBaseURL("")
 		})
 
+		migApp := newTestApp(t, app.WithAppName("Auth SaaS"))
+		migOut := consoletest.NewStubOutput()
+		code, err := console.NewCommandRunner(migApp, "cake").Run(
+			context.Background(),
+			[]string{"cake", "migrations", "migrate", "--no-lock"},
+			console.NewConsoleIo(migOut, consoletest.NewStubOutput(), nil),
+		)
+		if err != nil || code != console.CodeSuccess {
+			t.Fatalf("%s: migrate code=%d err=%v out=%s", dialect, code, err, migOut.Output())
+		}
+		_ = migApp.Close()
+
 		memMailer := mailer.NewMemoryTransport()
 		a := newTestApp(t,
 			app.WithAppName("Auth SaaS"),
@@ -1039,19 +1051,24 @@ func TestApplicationAuthE2EMultiDB(t *testing.T) {
 			t.Fatal("expected default auth plugin mounted")
 		}
 
-		migOut := consoletest.NewStubOutput()
-		code, err := console.NewCommandRunner(a, "cake").Run(
-			context.Background(),
-			[]string{"cake", "migrations", "migrate", "--no-lock"},
-			console.NewConsoleIo(migOut, consoletest.NewStubOutput(), nil),
-		)
-		if err != nil || code != console.CodeSuccess {
-			t.Fatalf("%s: migrate code=%d err=%v out=%s", dialect, code, err, migOut.Output())
-		}
-
 		datasource.Drop("default")
 		if err := a.Bootstrap(context.Background()); err != nil {
 			t.Fatalf("%s: Bootstrap: %v", dialect, err)
+		}
+		if err := a.InitJobs(); err != nil {
+			t.Fatalf("%s: InitJobs: %v", dialect, err)
+		}
+		if !a.JobRegistry().Has(auth.PasswordResetRequestJobKind) || !a.JobRegistry().Has(auth.SessionCleanupJobKind) {
+			t.Fatalf("%s: missing expected auth jobs in registry: %v", dialect, a.JobRegistry().Kinds())
+		}
+		var hasSessionCron bool
+		for _, cj := range a.JobScheduler().Jobs() {
+			if cj.Name == "auth.prune_sessions" && cj.Expr == "0 * * * *" && cj.Kind == auth.SessionCleanupJobKind {
+				hasSessionCron = true
+			}
+		}
+		if !hasSessionCron {
+			t.Fatalf("%s: expected auth.prune_sessions hourly cron schedule, got %+v", dialect, a.JobScheduler().Jobs())
 		}
 		srvCfg, err := a.ServerConfig()
 		if err != nil {
@@ -1126,11 +1143,28 @@ func TestApplicationAuthE2EMultiDB(t *testing.T) {
 			t.Fatalf("%s: IsSuperAdmin = (%v, %v), want (false, nil)", dialect, isAdmin, err)
 		}
 
-		// Open verify link and confirm verified lookup.
+		// Open verify link: GET renders confirmation form with Cache-Control: no-store without verifying;
+		// POST consumes token and confirms verified lookup.
 		verifyTok := extractLinkToken(t, memMailer.Last().GetBodyText(), base+"/auth/verify?token=")
-		verifyResp, _ := mustGet(t, browserA, srv.URL+"/auth/verify?token="+verifyTok)
+		verifyGetResp, verifyGetBody := mustGet(t, browserA, srv.URL+"/auth/verify?token="+verifyTok)
+		if verifyGetResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: GET /auth/verify = %d body=%s", dialect, verifyGetResp.StatusCode, verifyGetBody)
+		}
+		if cc := verifyGetResp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: GET /auth/verify Cache-Control = %q, want no-store", dialect, cc)
+		}
+		if _, err := a.Auth().IDByVerifiedEmail(ctx, "alice@example.com"); !errors.Is(err, auth.ErrEmailNotVerified) {
+			t.Fatalf("%s: GET /auth/verify should not verify email, got %v", dialect, err)
+		}
+		verifyResp, _ := mustPostForm(t, browserA, srv.URL+"/auth/verify", map[string]string{
+			"_csrfToken": extractInputCSRF(t, verifyGetBody),
+			"token":      verifyTok,
+		})
 		if verifyResp.StatusCode != http.StatusFound || verifyResp.Header.Get("Location") != base+"/auth/login" {
-			t.Fatalf("%s: GET /auth/verify = %d Location=%q", dialect, verifyResp.StatusCode, verifyResp.Header.Get("Location"))
+			t.Fatalf("%s: POST /auth/verify = %d Location=%q", dialect, verifyResp.StatusCode, verifyResp.Header.Get("Location"))
+		}
+		if cc := verifyResp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: POST /auth/verify Cache-Control = %q, want no-store", dialect, cc)
 		}
 		if verifiedID, err := a.Auth().IDByVerifiedEmail(ctx, "ALICE@example.com"); err != nil || verifiedID != alice.ID {
 			t.Fatalf("%s: IDByVerifiedEmail after verify = (%q, %v), want %q", dialect, verifiedID, err, alice.ID)
@@ -1209,11 +1243,14 @@ func TestApplicationAuthE2EMultiDB(t *testing.T) {
 		}
 
 		processed, err = jobs.RunAllPending(ctx, conn, a.JobRegistry())
-		if err != nil || processed != 1 {
-			t.Fatalf("%s: RunAllPending reset = (%d, %v)", dialect, processed, err)
+		if err != nil || processed != 3 {
+			t.Fatalf("%s: RunAllPending reset = (%d, %v), want (3, nil)", dialect, processed, err)
 		}
 		resetTok := extractLinkToken(t, memMailer.Last().GetBodyText(), base+"/auth/reset-password?token=")
-		_, resetHTML := mustGet(t, anon, srv.URL+"/auth/reset-password?token="+resetTok)
+		resetGetResp, resetHTML := mustGet(t, anon, srv.URL+"/auth/reset-password?token="+resetTok)
+		if cc := resetGetResp.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: GET /auth/reset-password Cache-Control = %q, want no-store", dialect, cc)
+		}
 		resetDone, _ := mustPostForm(t, anon, srv.URL+"/auth/reset-password", map[string]string{
 			"_csrfToken": extractInputCSRF(t, resetHTML),
 			"token":      resetTok,
@@ -1221,6 +1258,9 @@ func TestApplicationAuthE2EMultiDB(t *testing.T) {
 		})
 		if resetDone.StatusCode != http.StatusFound || resetDone.Header.Get("Location") != base+"/auth/login" {
 			t.Fatalf("%s: complete reset = %d Location=%q", dialect, resetDone.StatusCode, resetDone.Header.Get("Location"))
+		}
+		if cc := resetDone.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: POST /auth/reset-password Cache-Control = %q, want no-store", dialect, cc)
 		}
 
 		for label, cl := range map[string]*http.Client{"A": browserA, "B": browserB} {

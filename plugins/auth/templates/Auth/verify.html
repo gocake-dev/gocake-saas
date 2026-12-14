@@ -2,18 +2,25 @@
 <section class="auth-shell">
   <div class="card auth-card">
     <h1>Verify your email</h1>
-    <p class="auth-subtitle">Paste your verification token below or open the link from your email.</p>
+    {{ if .token }}
+      <p class="auth-subtitle">Confirm your email address below to complete verification.</p>
+    {{ else }}
+      <p class="auth-subtitle">Paste your verification token below or open the link from your email.</p>
+    {{ end }}
 
     <form method="post" action="/auth/verify" accept-charset="utf-8">
       <input type="hidden" name="_csrfToken" value="{{ .csrfToken }}">
-
-      <div class="input">
-        <label class="form-label" for="verify-token">Verification token</label>
-        <input id="verify-token" type="text" name="token" value="{{ .token }}" required autocomplete="off">
-      </div>
+      {{ if .token }}
+        <input type="hidden" name="token" value="{{ .token }}">
+      {{ else }}
+        <div class="input">
+          <label class="form-label" for="verify-token">Verification token</label>
+          <input id="verify-token" type="text" name="token" required autocomplete="off">
+        </div>
+      {{ end }}
 
       <div class="actions">
-        <button class="btn btn-primary" type="submit">Verify email</button>
+        <button class="btn btn-primary" type="submit">Confirm email address</button>
         <a class="btn" href="/auth/login">Back to sign in</a>
       </div>
     </form>

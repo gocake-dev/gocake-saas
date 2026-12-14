@@ -25,8 +25,26 @@ import (
 	"github.com/gocake-dev/gocake/routing"
 )
 
-// PluginName is the canonical GoCake plugin name for plugins/auth.
-const PluginName = "Auth"
+const (
+	// PluginName is the canonical GoCake plugin name for plugins/auth.
+	PluginName = "Auth"
+
+	// PasswordResetRequestJobKind is the jobs kind used to process password
+	// reset requests asynchronously so HTTP response latency does not leak
+	// account existence.
+	PasswordResetRequestJobKind = "auth.request_password_reset" //nolint:gosec // background job kind name, not a credential
+
+	// SessionCleanupJobKind is the jobs kind used to prune expired rows from
+	// the user_sessions table.
+	SessionCleanupJobKind = "auth.prune_sessions"
+)
+
+// PasswordResetRequestPayload is the JSON payload enqueued for
+// PasswordResetRequestJobKind jobs.
+type PasswordResetRequestPayload struct {
+	Email   string `json:"email"`
+	BaseURL string `json:"base_url,omitempty"`
+}
 
 //go:embed templates
 var embeddedTemplates embed.FS
@@ -68,6 +86,7 @@ type Plugin struct {
 	transport     mailer.Transport
 	transportFunc func() mailer.Transport
 	audit         AuditFunc
+	jobQueue      *jobs.Queue
 	jobsEnabled   atomic.Bool
 }
 
@@ -225,15 +244,36 @@ func (p *Plugin) Middleware(queue *cakehttp.MiddlewareQueue) *cakehttp.Middlewar
 	return queue.Add(p.middleware)
 }
 
-// RegisterJobs registers async auth email delivery and token pruning jobs, plus
-// an hourly token-cleanup cron schedule when sched is non-nil.
-func (p *Plugin) RegisterJobs(_ *jobs.Queue, reg *jobs.Registry, sched *jobs.Scheduler) error {
+// RegisterJobs registers async auth email delivery, async password-reset
+// request handling, token pruning, and session cleanup jobs, plus hourly
+// token and session cleanup cron schedules when sched is non-nil.
+func (p *Plugin) RegisterJobs(q *jobs.Queue, reg *jobs.Registry, sched *jobs.Scheduler) error {
 	if p.cfg.UseJobs == nil || *p.cfg.UseJobs {
 		p.jobsEnabled.Store(true)
+		if q != nil {
+			p.mu.Lock()
+			p.jobQueue = q
+			p.mu.Unlock()
+		}
 	}
 	if reg != nil {
 		if !reg.Has(authentication.FlowEmailJobKind) {
 			authentication.RegisterFlowEmailJob(reg, p.deliverFlowEmail)
+		}
+		if !reg.Has(PasswordResetRequestJobKind) {
+			jobs.Register(reg, PasswordResetRequestJobKind, func(ctx context.Context, payload PasswordResetRequestPayload) error {
+				flows, err := p.flowService(payload.BaseURL)
+				if err != nil {
+					return err
+				}
+				if err := flows.RequestPasswordReset(ctx, payload.Email); err != nil {
+					if errors.Is(err, authentication.ErrInvalidEmail) {
+						return jobs.Discard(err)
+					}
+					return err
+				}
+				return nil
+			})
 		}
 		if !reg.Has(authentication.TokenCleanupJobKind) {
 			jobs.Register(reg, authentication.TokenCleanupJobKind, func(ctx context.Context, _ struct{}) error {
@@ -245,10 +285,19 @@ func (p *Plugin) RegisterJobs(_ *jobs.Queue, reg *jobs.Registry, sched *jobs.Sch
 				return err
 			})
 		}
+		if !reg.Has(SessionCleanupJobKind) {
+			jobs.Register(reg, SessionCleanupJobKind, func(ctx context.Context, _ struct{}) error {
+				_, err := p.sessions.GC(ctx, p.sessions.getTimeout())
+				return err
+			})
+		}
 	}
 	if sched != nil {
 		if err := sched.Schedule("auth.prune_tokens", "0 * * * *", authentication.TokenCleanupJobKind, struct{}{}); err != nil {
 			return fmt.Errorf("auth: schedule token cleanup: %w", err)
+		}
+		if err := sched.Schedule("auth.prune_sessions", "0 * * * *", SessionCleanupJobKind, struct{}{}); err != nil {
+			return fmt.Errorf("auth: schedule session cleanup: %w", err)
 		}
 	}
 	return nil
@@ -365,21 +414,53 @@ func (p *Plugin) resolveTransport() mailer.Transport {
 	return tr
 }
 
-func (p *Plugin) flowService() (*authentication.FlowService, error) {
+func (p *Plugin) getJobQueue() *jobs.Queue {
+	p.mu.RLock()
+	q := p.jobQueue
+	p.mu.RUnlock()
+	return q
+}
+
+func (p *Plugin) resolveBaseURL() string {
+	if b := strings.TrimSpace(p.cfg.BaseURL); b != "" {
+		return b
+	}
+	if b := strings.TrimSpace(routing.FullBaseURL()); b != "" {
+		return b
+	}
+	if b, ok := core.AppConfig().Read("App.fullBaseUrl").(string); ok {
+		return strings.TrimSpace(b)
+	}
+	return ""
+}
+
+func (p *Plugin) flowService(baseURLOverride ...string) (*authentication.FlowService, error) {
+	store, err := p.tokenStore()
+	if err != nil {
+		return nil, err
+	}
+	return p.flowServiceWithTokenStore(store, baseURLOverride...)
+}
+
+func (p *Plugin) flowServiceWithTokenStore(store *authentication.TokenStore, baseURLOverride ...string) (*authentication.FlowService, error) {
 	conn, err := p.conn()
 	if err != nil {
 		return nil, err
 	}
-	var tokenOpts []authentication.TokenStoreOption
-	if p.cfg.Now != nil {
-		tokenOpts = append(tokenOpts, authentication.WithTokenClock(p.cfg.Now))
+	baseURL := strings.TrimSpace(p.cfg.BaseURL)
+	if baseURL == "" && len(baseURLOverride) > 0 {
+		baseURL = strings.TrimSpace(baseURLOverride[0])
 	}
 	var queue *jobs.Queue
 	if p.jobsEnabled.Load() {
-		queue = jobs.NewQueue(conn)
+		if q := p.getJobQueue(); q != nil {
+			queue = q
+		} else {
+			queue = jobs.NewQueue(conn)
+		}
 	}
 	return authentication.NewFlowService(authentication.FlowConfig{
-		Tokens:             authentication.NewTokenStore(conn, tokenOpts...),
+		Tokens:             store,
 		Users:              p.users,
 		PasswordHasher:     p.hasher,
 		PasswordMinLength:  MinPasswordLength,
@@ -388,13 +469,29 @@ func (p *Plugin) flowService() (*authentication.FlowService, error) {
 		FromEmail:          p.cfg.FromEmail,
 		FromName:           p.cfg.FromName,
 		Queue:              queue,
-		BaseURL:            p.cfg.BaseURL,
+		BaseURL:            baseURL,
 		VerifyPath:         "/auth/verify",
 		ResetPath:          "/auth/reset-password",
 		VerifyTTL:          p.cfg.VerifyTTL,
 		ResetTTL:           p.cfg.ResetTTL,
 		Logger:             p.logger,
 	}), nil
+}
+
+func (p *Plugin) sendAuthEmail(ctx context.Context, payload authentication.FlowEmailPayload) error {
+	if q := p.getJobQueue(); q != nil {
+		_, err := q.Enqueue(ctx, authentication.FlowEmailJobKind, payload)
+		return err
+	}
+	if p.jobsEnabled.Load() {
+		conn, err := p.conn()
+		if err != nil {
+			return err
+		}
+		_, err = jobs.NewQueue(conn).Enqueue(ctx, authentication.FlowEmailJobKind, payload)
+		return err
+	}
+	return p.deliverFlowEmail(ctx, payload)
 }
 
 func (p *Plugin) deliverFlowEmail(ctx context.Context, payload authentication.FlowEmailPayload) error {

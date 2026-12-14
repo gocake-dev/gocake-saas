@@ -73,7 +73,13 @@ func (c *AuthController) Register(ctx context.Context) error {
 	c.Set("name", name)
 
 	user, fieldErrs, err := c.plugin.users.Register(ctx, body)
-	if err != nil && !errors.Is(err, ErrEmailTaken) {
+	if err != nil {
+		if errors.Is(err, ErrEmailAlreadyExists) {
+			c.sendExistingAccountNotice(ctx, email)
+			c.plugin.emitAudit(ctx, "", "auth.register_duplicate", "email", map[string]any{"email": email})
+			c.Flash().Info(registerNeutralFlash)
+			return c.Redirect("/auth/login")
+		}
 		return err
 	}
 	if len(fieldErrs) > 0 {
@@ -89,38 +95,73 @@ func (c *AuthController) Register(ctx context.Context) error {
 	}
 	if err := flows.RequestEmailVerification(ctx, user.ID, user.Email); err != nil {
 		c.plugin.logger.ErrorContext(ctx, "auth: failed to queue verification email", "user_id", user.ID, "error", err)
-		c.Flash().Warning("Account created, but we could not send the verification email yet. You can resend it from your dashboard.")
-	} else {
-		c.Flash().Success("Account created. Check your email to verify your address, then sign in.")
 	}
 	c.plugin.emitAudit(WithUserID(ctx, user.ID), user.ID, "auth.register", "user:"+user.ID, map[string]any{"email": user.Email})
+	c.Flash().Info(registerNeutralFlash)
 	return c.Redirect("/auth/login")
 }
 
-// Verify handles GET /auth/verify?token=... and POST /auth/verify.
-func (c *AuthController) Verify(ctx context.Context) error {
-	token := strings.TrimSpace(c.Request().Query().Get("token"))
-	if c.Request().IsMethod(http.MethodPost) {
-		if bodyTok := strings.TrimSpace(mapString(c.Request().ParsedBody(), "token")); bodyTok != "" {
-			token = bodyTok
-		}
-		if token == "" {
-			c.Flash().Error("Verification token is required.")
-			c.Response().SetStatus(http.StatusUnprocessableEntity)
-			return nil
-		}
+const registerNeutralFlash = "If your details are valid, check your email for next steps."
+
+func (c *AuthController) sendExistingAccountNotice(ctx context.Context, email string) {
+	loginURL := "/auth/login"
+	forgotURL := "/auth/forgot-password"
+	if base := strings.TrimRight(c.plugin.resolveBaseURL(), "/"); base != "" {
+		loginURL = base + loginURL
+		forgotURL = base + forgotURL
 	}
-	c.Set("token", token)
-	if token == "" {
+	payload := authentication.FlowEmailPayload{
+		To:      email,
+		Subject: "Registration attempt for your account",
+		TextBody: "Someone tried to register with your email address.\n\n" +
+			"If this was you, sign in at " + loginURL + " or reset your password at " + forgotURL + ".\n\n" +
+			"If you did not make this request, you can safely ignore this message.",
+	}
+	if err := c.plugin.sendAuthEmail(ctx, payload); err != nil {
+		c.plugin.logger.ErrorContext(ctx, "auth: failed to queue existing-account notice email", "error", err)
+	}
+}
+
+// Verify handles GET /auth/verify?token=... (confirmation page only) and POST /auth/verify.
+func (c *AuthController) Verify(ctx context.Context) error {
+	setNoStore(c.Response())
+	token := strings.TrimSpace(c.Request().Query().Get("token"))
+	if !c.Request().IsMethod(http.MethodPost) {
+		c.Set("token", token)
 		return nil
 	}
 
-	flows, err := c.plugin.flowService()
+	if bodyTok := strings.TrimSpace(mapString(c.Request().ParsedBody(), "token")); bodyTok != "" {
+		token = bodyTok
+	}
+	if token == "" {
+		c.Set("token", "")
+		c.Flash().Error("Verification token is required.")
+		c.Response().SetStatus(http.StatusUnprocessableEntity)
+		return nil
+	}
+
+	store, err := c.plugin.tokenStore()
+	if err != nil {
+		return err
+	}
+	tok, err := store.Verify(ctx, authentication.TokenPurposeEmailVerify, token)
+	if err != nil {
+		if errors.Is(err, authentication.ErrInvalidOrExpiredToken) {
+			c.Set("token", "")
+			c.Flash().Error("Verification link is invalid or has expired.")
+			c.Response().SetStatus(http.StatusBadRequest)
+			return nil
+		}
+		return err
+	}
+	flows, err := c.plugin.flowServiceWithTokenStore(store)
 	if err != nil {
 		return err
 	}
 	if err := flows.ConfirmEmailVerification(ctx, token); err != nil {
 		if errors.Is(err, authentication.ErrInvalidOrExpiredToken) {
+			c.Set("token", "")
 			c.Flash().Error("Verification link is invalid or has expired.")
 			c.Response().SetStatus(http.StatusBadRequest)
 			return nil
@@ -128,14 +169,10 @@ func (c *AuthController) Verify(ctx context.Context) error {
 		return err
 	}
 
-	actorID, _ := CurrentUserIDFromRequest(c.Request())
-	object := "user"
-	if actorID != "" {
-		object = "user:" + actorID
-	}
-	c.plugin.emitAudit(ctx, actorID, "auth.verify_email", object, nil)
+	verifiedUserID := tok.UserID
+	c.plugin.emitAudit(WithUserID(ctx, verifiedUserID), verifiedUserID, "auth.verify_email", "user:"+verifiedUserID, nil)
 	c.Flash().Success("Your email address has been verified.")
-	if actorID != "" {
+	if sessionUserID, _ := CurrentUserIDFromRequest(c.Request()); sessionUserID != "" {
 		return c.Redirect("/dashboard")
 	}
 	return c.Redirect("/auth/login")
@@ -210,17 +247,26 @@ func (c *AuthController) ForgotPassword(ctx context.Context) error {
 		return nil
 	}
 
-	flows, err := c.plugin.flowService()
-	if err != nil {
-		return err
-	}
-	if err := flows.RequestPasswordReset(ctx, email); err != nil {
-		if errors.Is(err, authentication.ErrInvalidEmail) {
-			c.Flash().Error("Enter a valid email address.")
-			c.Response().SetStatus(http.StatusUnprocessableEntity)
-			return nil
+	if q := c.plugin.getJobQueue(); q != nil {
+		if _, err := q.Enqueue(ctx, PasswordResetRequestJobKind, PasswordResetRequestPayload{
+			Email:   email,
+			BaseURL: c.plugin.resolveBaseURL(),
+		}); err != nil {
+			return err
 		}
-		return err
+	} else {
+		flows, err := c.plugin.flowService()
+		if err != nil {
+			return err
+		}
+		if err := flows.RequestPasswordReset(ctx, email); err != nil {
+			if errors.Is(err, authentication.ErrInvalidEmail) {
+				c.Flash().Error("Enter a valid email address.")
+				c.Response().SetStatus(http.StatusUnprocessableEntity)
+				return nil
+			}
+			return err
+		}
 	}
 
 	c.plugin.emitAudit(ctx, "", "auth.password_reset_requested", "email", map[string]any{"email": email})
@@ -230,6 +276,7 @@ func (c *AuthController) ForgotPassword(ctx context.Context) error {
 
 // ResetPassword handles GET /auth/reset-password and POST /auth/reset-password.
 func (c *AuthController) ResetPassword(ctx context.Context) error {
+	setNoStore(c.Response())
 	token := strings.TrimSpace(c.Request().Query().Get("token"))
 	if !c.Request().IsMethod(http.MethodPost) {
 		c.Set("token", token)
@@ -332,4 +379,10 @@ func loginActionURL(safeRedirect string) string {
 		return "/auth/login"
 	}
 	return "/auth/login?redirect=" + url.QueryEscape(safeRedirect)
+}
+
+func setNoStore(resp *cakehttp.Response) {
+	if resp != nil {
+		resp.Header().Set("Cache-Control", "no-store")
+	}
 }
