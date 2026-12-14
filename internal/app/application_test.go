@@ -752,12 +752,52 @@ func TestAddPluginErrorsHookOrderingAndMiddlewareSafety(t *testing.T) {
 	if err := a.Bootstrap(context.Background()); err != nil {
 		t.Fatalf("Bootstrap: %v", err)
 	}
+	if err := a.PluginBootstrap(context.Background()); err != nil {
+		t.Fatalf("PluginBootstrap: %v", err)
+	}
+	// Repeating PluginBootstrap must be idempotent (HTTP Server.Run calls it per request).
+	if err := a.PluginBootstrap(context.Background()); err != nil {
+		t.Fatalf("second PluginBootstrap: %v", err)
+	}
 	if err := a.InitRealtime(context.Background()); err != nil {
 		t.Fatalf("InitRealtime: %v", err)
 	}
 	wantOrder := []string{"Services", "Bootstrap", "RegisterJobs", "RegisterRealtime"}
 	if got := orderedPlug.hookOrder(); !slices.Equal(got, wantOrder) {
 		t.Fatalf("plugin hook order = %v, want %v", got, wantOrder)
+	}
+
+	// CLI runner lifecycle (`cake version`) must invoke plugin Bootstrap and Services exactly once,
+	// even if PluginBootstrap is later invoked by `cake server` handling an HTTP request.
+	cliPlug := newTestEchoPlugin(nil)
+	cliApp := newTestApp(t,
+		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithPlugins(cliPlug),
+	)
+	cliOut := consoletest.NewStubOutput()
+	cliErr := consoletest.NewStubOutput()
+	cliIO := console.NewConsoleIo(cliOut, cliErr, nil)
+	if code, err := console.NewCommandRunner(cliApp, "cake").Run(context.Background(), []string{"cake", "version"}, cliIO); err != nil || code != console.CodeSuccess {
+		t.Fatalf("cake version failed (code=%d err=%v): %s", code, err, cliErr.Output())
+	}
+	if err := cliApp.PluginBootstrap(context.Background()); err != nil {
+		t.Fatalf("post-CLI PluginBootstrap: %v", err)
+	}
+	cliHooks := cliPlug.hookOrder()
+	bootCount, jobsCount := 0, 0
+	bootIdx, jobsIdx := -1, -1
+	for i, h := range cliHooks {
+		switch h {
+		case "Bootstrap":
+			bootCount++
+			bootIdx = i
+		case "RegisterJobs":
+			jobsCount++
+			jobsIdx = i
+		}
+	}
+	if bootCount != 1 || jobsCount != 1 || bootIdx < 0 || jobsIdx <= bootIdx {
+		t.Fatalf("CLI plugin hook order = %v: want exactly 1 Bootstrap before 1 RegisterJobs", cliHooks)
 	}
 }
 

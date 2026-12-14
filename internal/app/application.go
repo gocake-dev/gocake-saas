@@ -418,20 +418,22 @@ func (a *Application) Bootstrap(ctx context.Context) error {
 		return err
 	}
 
-	// Build container (running plugin Services hooks) and run plugin Bootstrap
-	// hooks before RegisterJobs so plugins have initialized dependencies first.
-	_ = a.ContainerContext(ctx)
-	if err := a.PluginBootstrap(ctx); err != nil {
-		return err
-	}
-
 	a.wireStaticPluginHooks()
+	return a.initJobHandles()
+}
+
+// InitJobs initializes the DB-backed jobs Queue, Worker, and Scheduler and runs
+// RegisterJobs hooks once per loaded plugin.
+func (a *Application) InitJobs() error {
 	return a.initJobs()
 }
 
 // PluginBootstrap runs BootstrapPlugin and EventsPlugin hooks once per loaded
-// plugin and wires static hooks for any plugins added during bootstrap.
+// plugin, wires static hooks for any plugins added during bootstrap, and
+// initializes background job registrations.
 func (a *Application) PluginBootstrap(ctx context.Context) error {
+	// Ensure container (and plugin Services hooks) exist before Bootstrap/RegisterJobs.
+	_ = a.ContainerContext(ctx)
 	err := forEachPluginHook(a.Plugins(), core.HookBootstrap, a.wiredBootstrap, func(p core.Plugin) error {
 		bp, ok := p.(core.BootstrapPlugin)
 		if !ok {
@@ -453,7 +455,7 @@ func (a *Application) PluginBootstrap(ctx context.Context) error {
 		return nil
 	})
 	a.wireStaticPluginHooks()
-	return nil
+	return a.initJobs()
 }
 
 // InitRealtime initializes the realtime Hub (using DBPollBroker when configured
@@ -580,7 +582,7 @@ func (a *Application) wireStaticPluginHooks() {
 	pluginRoutes(plugins, routing.NewRouteBuilder(a.routes, "/", nil), a.wiredRoutes)
 }
 
-func (a *Application) initJobs() error {
+func (a *Application) initJobHandles() error {
 	conn, err := a.dbConnection()
 	if err != nil {
 		return err
@@ -595,7 +597,13 @@ func (a *Application) initJobs() error {
 	if !a.jobRegistry.Has(mailer.SendJobKind) {
 		mailer.RegisterJob(a.jobRegistry, a.mailerTransport, mailer.WithTransportFactory(a.transportFactory))
 	}
+	return nil
+}
 
+func (a *Application) initJobs() error {
+	if err := a.initJobHandles(); err != nil {
+		return err
+	}
 	return pluginJobs(a.Plugins(), a.jobQueue, a.jobRegistry, a.jobScheduler, a.wiredJobs)
 }
 
@@ -640,7 +648,16 @@ func (a *Application) shouldSecureCSRFCookie() bool {
 // Console registers default GoCake commands, jobs commands, and embedded-worker
 // aware `server` command.
 func (a *Application) Console(commands *console.CommandCollection) *console.CommandCollection {
+	// console.CommandRunner calls Plugins().Bootstrap(ctx) immediately before
+	// Console(commands); mark those plugins so a subsequent HTTP request inside
+	// `cake server` does not run their Bootstrap hook a second time.
+	for p := range a.Plugins().With(core.HookBootstrap) {
+		a.wiredBootstrap[p.Name()] = true
+	}
 	a.wireStaticPluginHooks()
+	if err := a.initJobs(); err != nil {
+		a.logger.Error("failed to initialize jobs during console setup", "error", err)
+	}
 	command.AddDefaultCommands(commands, a, a.routes, a.migrations)
 	var conn *database.Connection
 	if a.jobQueue != nil {
@@ -817,6 +834,10 @@ func (c *serverCommand) Execute(ctx context.Context, args *console.Arguments, io
 
 	cfg, err := c.app.ServerConfig()
 	if err != nil {
+		io.Error(err.Error())
+		return console.CodeError, err
+	}
+	if err := c.app.InitJobs(); err != nil {
 		io.Error(err.Error())
 		return console.CodeError, err
 	}
