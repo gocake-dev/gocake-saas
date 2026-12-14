@@ -1,0 +1,62 @@
+{{assign "title" "Workspaces"}}
+<section class="hero">
+  <span class="badge badge-accent">Multi-Tenant</span>
+  <h1>Your workspaces</h1>
+  <p>Select a workspace to open or create a new team workspace.</p>
+</section>
+
+<div class="grid">
+  <section class="card" aria-label="Workspace list">
+    <h2>Workspaces</h2>
+    {{ if .workspaces }}
+      <div class="table-responsive">
+        <table>
+          <thead>
+            <tr>
+              <th>Workspace</th>
+              <th>Slug</th>
+              <th>Role</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {{ range .workspaces }}
+              <tr>
+                <td><a href="/w/{{ .Workspace.Slug }}">{{ .Workspace.Name }}</a></td>
+                <td><code>/w/{{ .Workspace.Slug }}</code></td>
+                <td><span class="badge">{{ .Role }}</span></td>
+                <td><a class="btn btn-sm" href="/w/{{ .Workspace.Slug }}">Open</a></td>
+              </tr>
+            {{ end }}
+          </tbody>
+        </table>
+      </div>
+    {{ else }}
+      <p>You do not belong to any workspaces yet. Create your first workspace using the form.</p>
+    {{ end }}
+  </section>
+
+  <section class="card" aria-label="Create workspace">
+    <h2>Create workspace</h2>
+    <form method="post" action="/workspaces" accept-charset="utf-8">
+      <input type="hidden" name="_csrfToken" value="{{ .csrfToken }}">
+
+      <div class="input{{ if index .errors "name" }} error{{ end }}">
+        <label class="form-label" for="workspace-name">Workspace name</label>
+        <input id="workspace-name" type="text" name="name" value="{{ .name }}" required maxlength="255" placeholder="Acme Inc.">
+        {{ with index .errors "name" }}<div class="error-message">{{ . }}</div>{{ end }}
+      </div>
+
+      <div class="input{{ if index .errors "slug" }} error{{ end }}">
+        <label class="form-label" for="workspace-slug">URL slug (optional)</label>
+        <input id="workspace-slug" type="text" name="slug" value="{{ .slug }}" maxlength="63" pattern="[a-z0-9][a-z0-9-]*[a-z0-9]|[a-z0-9]" placeholder="acme-inc">
+        {{ with index .errors "slug" }}<div class="error-message">{{ . }}</div>{{ end }}
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" type="submit">Create workspace</button>
+        <a class="btn" href="/invites/accept">Accept invite token</a>
+      </div>
+    </form>
+  </section>
+</div>

@@ -1,0 +1,38 @@
+{{assign "title" .workspace.Name}}
+<section class="hero">
+  <div class="actions">
+    <span class="badge badge-accent">{{ .membership.Role }}</span>
+    <details class="dropdown">
+      <summary>Switch workspace ({{ .workspace.Name }})</summary>
+      <div class="dropdown-menu">
+        {{ range .workspaces }}
+          <a class="dropdown-item" href="/w/{{ .Workspace.Slug }}">{{ .Workspace.Name }} ({{ .Role }})</a>
+        {{ end }}
+        <a class="dropdown-item" href="/workspaces">Manage all workspaces</a>
+      </div>
+    </details>
+  </div>
+  <h1>{{ .workspace.Name }}</h1>
+  <p>Tenant slug: <code>/w/{{ .workspace.Slug }}</code> &middot; Your role: <strong>{{ .membership.Role }}</strong>.</p>
+  <div class="actions">
+    <a class="btn btn-primary" href="/w/{{ .workspace.Slug }}/members">Members &amp; Invites</a>
+    <a class="btn" href="/workspaces">All workspaces</a>
+  </div>
+</section>
+
+<section class="grid" aria-label="Workspace details">
+  <article class="card">
+    <h2>Tenant Isolation</h2>
+    <p>All requests under <code>/w/{{ .workspace.Slug }}</code> verify active workspace membership and return <code>404 Not Found</code> to non-members.</p>
+  </article>
+  <article class="card">
+    <h2>Role Permissions</h2>
+    {{ if .canManage }}
+      <p>As an <strong>owner</strong>, you can invite owners/admins/members, manage all roles, remove members, and configure workspace settings.</p>
+    {{ else if .canInvite }}
+      <p>As an <strong>admin</strong>, you can invite and remove workspace members.</p>
+    {{ else }}
+      <p>As a <strong>member</strong>, you can view workspace resources and your membership.</p>
+    {{ end }}
+  </article>
+</section>

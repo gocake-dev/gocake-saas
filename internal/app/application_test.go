@@ -39,6 +39,7 @@ import (
 
 	"github.com/gocake-dev/gocake-saas/internal/app"
 	"github.com/gocake-dev/gocake-saas/plugins/auth"
+	"github.com/gocake-dev/gocake-saas/plugins/tenancy"
 	"github.com/gocake-dev/gocake-saas/testutil"
 )
 
@@ -241,7 +242,7 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		if err := json.Unmarshal([]byte(inspectOut), &report); err != nil {
 			t.Fatalf("%s: invalid inspect JSON: %v\n%s", dialect, err, inspectOut)
 		}
-		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 8 || len(report.Migrations.Pending) != 0 {
+		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 11 || len(report.Migrations.Pending) != 0 {
 			t.Fatalf("%s: unexpected migration state: %+v", dialect, report.Migrations)
 		}
 
@@ -1358,6 +1359,225 @@ func extractTokenSecret(t *testing.T, body string) string {
 		t.Fatalf("missing token-secret in HTML:\n%s", body)
 	}
 	return html.UnescapeString(strings.TrimSpace(m[1]))
+}
+
+func TestApplicationTenancyE2EMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		testutil.SetDefaultDSN(t, dsn)
+		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
+		t.Cleanup(func() {
+			_ = routing.SetFullBaseURL("")
+		})
+
+		migApp := newTestApp(t, app.WithAppName("Tenancy SaaS"))
+		migOut := consoletest.NewStubOutput()
+		code, err := console.NewCommandRunner(migApp, "cake").Run(
+			context.Background(),
+			[]string{"cake", "migrations", "migrate", "--no-lock"},
+			console.NewConsoleIo(migOut, consoletest.NewStubOutput(), nil),
+		)
+		if err != nil || code != console.CodeSuccess {
+			t.Fatalf("%s: migrate code=%d err=%v out=%s", dialect, code, err, migOut.Output())
+		}
+		_ = migApp.Close()
+
+		memMailer := mailer.NewMemoryTransport()
+		var (
+			auditMu sync.Mutex
+			audits  []string
+		)
+		a := newTestApp(t,
+			app.WithAppName("Tenancy SaaS"),
+			app.WithMailerTransport(memMailer),
+			app.WithTenancyConfig(tenancy.Config{
+				Audit: func(_ context.Context, wsID, actorID, verb, object string, _ map[string]any) error {
+					auditMu.Lock()
+					audits = append(audits, verb+":"+wsID+":"+actorID+":"+object)
+					auditMu.Unlock()
+					return nil
+				},
+			}),
+		)
+		if a.Tenancy() == nil {
+			t.Fatal("expected default tenancy plugin mounted")
+		}
+
+		datasource.Drop("default")
+		if err := a.Bootstrap(context.Background()); err != nil {
+			t.Fatalf("%s: Bootstrap: %v", dialect, err)
+		}
+		if err := a.InitJobs(); err != nil {
+			t.Fatalf("%s: InitJobs: %v", dialect, err)
+		}
+		srvCfg, err := a.ServerConfig()
+		if err != nil {
+			t.Fatalf("%s: ServerConfig: %v", dialect, err)
+		}
+		srv := httptest.NewServer(cakehttp.NewServer(a, srvCfg, slog.New(slog.DiscardHandler)))
+		defer srv.Close()
+
+		newClient := func() *http.Client {
+			jar, jarErr := cookiejar.New(nil)
+			if jarErr != nil {
+				t.Fatal(jarErr)
+			}
+			return &http.Client{
+				Jar: jar,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+		}
+
+		ctx := context.Background()
+		const base = "http://127.0.0.1"
+		rawConn, err := datasource.Get("default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := rawConn.(*database.Connection)
+
+		registerVerifyLogin := func(name, email string) (*http.Client, string) {
+			t.Helper()
+			cl := newClient()
+			_, regHTML := mustGet(t, cl, srv.URL+"/auth/register")
+			mustPostForm(t, cl, srv.URL+"/auth/register", map[string]string{
+				"_csrfToken": extractInputCSRF(t, regHTML),
+				"name":       name,
+				"email":      email,
+				"password":   "super-secret-pass-123",
+			})
+			if _, jErr := jobs.RunAllPending(ctx, conn, a.JobRegistry()); jErr != nil {
+				t.Fatalf("%s: RunAllPending register %s: %v", dialect, email, jErr)
+			}
+			verifyTok := extractLinkToken(t, memMailer.Last().GetBodyText(), base+"/auth/verify?token=")
+			_, verHTML := mustGet(t, cl, srv.URL+"/auth/verify?token="+verifyTok)
+			mustPostForm(t, cl, srv.URL+"/auth/verify", map[string]string{
+				"_csrfToken": extractInputCSRF(t, verHTML),
+				"token":      verifyTok,
+			})
+			_, loginHTML := mustGet(t, cl, srv.URL+"/auth/login")
+			loginResp, _ := mustPostForm(t, cl, srv.URL+"/auth/login", map[string]string{
+				"_csrfToken": extractInputCSRF(t, loginHTML),
+				"email":      email,
+				"password":   "super-secret-pass-123",
+			})
+			if loginResp.StatusCode != http.StatusFound {
+				t.Fatalf("%s: login %s failed: %d", dialect, email, loginResp.StatusCode)
+			}
+			u, fErr := a.Auth().UserStore().FindByEmail(ctx, email)
+			if fErr != nil || u == nil {
+				t.Fatalf("%s: FindByEmail(%s): (%+v, %v)", dialect, email, u, fErr)
+			}
+			return cl, u.ID
+		}
+
+		aliceClient, aliceID := registerVerifyLogin("Alice Owner", "alice-tenancy@example.com")
+		bobClient, bobID := registerVerifyLogin("Bob Member", "bob-tenancy@example.com")
+		memMailer.Reset()
+
+		// Nav shows Workspaces when signed in.
+		_, dashBody := mustGet(t, aliceClient, srv.URL+"/dashboard")
+		if !strings.Contains(dashBody, `href="/workspaces"`) {
+			t.Fatalf("%s: expected Workspaces link in signed-in nav:\n%s", dialect, dashBody)
+		}
+
+		// Alice creates workspace Alpha via HTTP POST /workspaces; Bob creates Beta.
+		_, wsPage := mustGet(t, aliceClient, srv.URL+"/workspaces")
+		createAlpha, _ := mustPostForm(t, aliceClient, srv.URL+"/workspaces", map[string]string{
+			"_csrfToken": extractInputCSRF(t, wsPage),
+			"name":       "Alpha Org",
+			"slug":       "alpha-e2e",
+		})
+		if createAlpha.StatusCode != http.StatusFound || createAlpha.Header.Get("Location") != base+"/w/alpha-e2e" {
+			t.Fatalf("%s: create Alpha = %d Location=%q", dialect, createAlpha.StatusCode, createAlpha.Header.Get("Location"))
+		}
+		_, wsPageB := mustGet(t, bobClient, srv.URL+"/workspaces")
+		createBeta, _ := mustPostForm(t, bobClient, srv.URL+"/workspaces", map[string]string{
+			"_csrfToken": extractInputCSRF(t, wsPageB),
+			"name":       "Beta Org",
+			"slug":       "beta-e2e",
+		})
+		if createBeta.StatusCode != http.StatusFound || createBeta.Header.Get("Location") != base+"/w/beta-e2e" {
+			t.Fatalf("%s: create Beta = %d Location=%q", dialect, createBeta.StatusCode, createBeta.Header.Get("Location"))
+		}
+
+		// Anti-IDOR: Alice accessing Bob's /w/beta-e2e returns 404 (not 403, not 200).
+		idorResp, _ := mustGet(t, aliceClient, srv.URL+"/w/beta-e2e")
+		if idorResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: cross-tenant GET /w/beta-e2e = %d, want 404", dialect, idorResp.StatusCode)
+		}
+		idorMem, _ := mustGet(t, aliceClient, srv.URL+"/w/beta-e2e/members")
+		if idorMem.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: cross-tenant GET /w/beta-e2e/members = %d, want 404", dialect, idorMem.StatusCode)
+		}
+
+		// Alice invites Bob to Alpha as admin; invite email enqueued in tx and delivered via worker.
+		_, membersHTML := mustGet(t, aliceClient, srv.URL+"/w/alpha-e2e/members")
+		invPostResp, invPostBody := mustPostForm(t, aliceClient, srv.URL+"/w/alpha-e2e/invites", map[string]string{
+			"_csrfToken": extractInputCSRF(t, membersHTML),
+			"email":      "bob-tenancy@example.com",
+			"role":       tenancy.RoleAdmin,
+		})
+		if invPostResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: POST /w/alpha-e2e/invites = %d body=%s", dialect, invPostResp.StatusCode, invPostBody)
+		}
+		processed, err := jobs.RunAllPending(ctx, conn, a.JobRegistry())
+		if err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending invite mail = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+		memMailer.AssertSentTo(t, "bob-tenancy@example.com")
+		inviteTok := extractLinkToken(t, memMailer.Last().GetBodyText(), base+"/invites/accept?token=")
+
+		// GET confirmation form must not consume invite; Cache-Control: no-store must be set.
+		getInv, getInvHTML := mustGet(t, bobClient, srv.URL+"/invites/accept?token="+inviteTok)
+		if getInv.StatusCode != http.StatusOK || getInv.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: GET /invites/accept = %d cc=%q", dialect, getInv.StatusCode, getInv.Header.Get("Cache-Control"))
+		}
+		alphaWS, err := a.Tenancy().Store().FindWorkspaceBySlug(ctx, "alpha-e2e")
+		if err != nil || alphaWS == nil {
+			t.Fatalf("%s: FindWorkspaceBySlug: %v", dialect, err)
+		}
+		if isMem, err := a.Tenancy().IsMember(ctx, alphaWS.ID, bobID); err != nil || isMem {
+			t.Fatalf("%s: GET /invites/accept should not grant membership: (%v, %v)", dialect, isMem, err)
+		}
+
+		// Wrong user (Alice) attempting POST /invites/accept with Bob's token gets 403.
+		_, aliceInvHTML := mustGet(t, aliceClient, srv.URL+"/invites/accept?token="+inviteTok)
+		wrongUserResp, _ := mustPostForm(t, aliceClient, srv.URL+"/invites/accept", map[string]string{
+			"_csrfToken": extractInputCSRF(t, aliceInvHTML),
+			"token":      inviteTok,
+			"role":       tenancy.RoleOwner,
+		})
+		if wrongUserResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: wrong user accept invite = %d, want 403", dialect, wrongUserResp.StatusCode)
+		}
+
+		// Bob POSTs acceptance with tampered role=owner; receives server-side role "admin".
+		accResp, accBody := mustPostForm(t, bobClient, srv.URL+"/invites/accept", map[string]string{
+			"_csrfToken": extractInputCSRF(t, getInvHTML),
+			"token":      inviteTok,
+			"role":       tenancy.RoleOwner,
+		})
+		if accResp.StatusCode != http.StatusFound || accResp.Header.Get("Location") != base+"/w/alpha-e2e" {
+			t.Fatalf("%s: Bob accept invite = %d Location=%q body=%s", dialect, accResp.StatusCode, accResp.Header.Get("Location"), accBody)
+		}
+		role, err := a.Tenancy().WorkspaceRole(ctx, alphaWS.ID, bobID)
+		if err != nil || role != tenancy.RoleAdmin {
+			t.Fatalf("%s: Bob WorkspaceRole = (%q, %v), want admin", dialect, role, err)
+		}
+		if aliceRole, err := a.Tenancy().WorkspaceRole(ctx, alphaWS.ID, aliceID); err != nil || aliceRole != tenancy.RoleOwner {
+			t.Fatalf("%s: Alice WorkspaceRole = (%q, %v), want owner", dialect, aliceRole, err)
+		}
+
+		auditMu.Lock()
+		auditLen := len(audits)
+		auditMu.Unlock()
+		if auditLen < 3 {
+			t.Fatalf("%s: expected tenancy audit callbacks recorded, got %v", dialect, audits)
+		}
+	})
 }
 
 func extractInputCSRF(t *testing.T, body string) string {

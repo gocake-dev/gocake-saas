@@ -55,6 +55,37 @@ check_plugin_deps() {
   '
 }
 
+check_non_admin_scaffolds() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "check-boundaries: python3 not found for scaffold scope check" >&2
+    exit 1
+  fi
+  python3 -c '
+import json, sys
+report = json.load(sys.stdin)
+errors = []
+for ctrl in report.get("controllers") or []:
+    sc = ctrl.get("scaffold")
+    if not sc:
+        continue
+    prefix = (ctrl.get("prefix") or "").strip().lower()
+    if prefix == "admin" or prefix.startswith("admin/"):
+        continue
+    has_scope = bool(sc.get("hasScopeQuery"))
+    has_auth = bool(sc.get("hasAuthorize"))
+    if not has_scope or not has_auth:
+        name = ctrl.get("name")
+        errors.append(
+            f"unscoped non-admin scaffold controller {name!r}: "
+            f"hasScopeQuery={has_scope}, hasAuthorize={has_auth}"
+        )
+if errors:
+    for err in errors:
+        print(err, file=sys.stderr)
+    sys.exit(1)
+'
+}
+
 if [ "${1:-}" = "--check-deps" ]; then
   if [ -z "${2:-}" ]; then
     echo "usage: $0 --check-deps <module_path>" >&2
@@ -65,6 +96,11 @@ if [ "${1:-}" = "--check-deps" ]; then
     echo "$violations" >&2
     exit 1
   fi
+  exit 0
+fi
+
+if [ "${1:-}" = "--check-scaffolds" ]; then
+  check_non_admin_scaffolds
   exit 0
 fi
 
@@ -126,4 +162,14 @@ if [ -d plugins ] && find plugins -name '*.go' -print -quit | grep -q .; then
   echo "plugins boundary check: OK"
 else
   echo "plugins boundary check: no ./plugins packages yet; OK"
+fi
+
+# 3. Verify every non-admin scaffold controller reported by `cake inspect --json`
+#    configures tenant-isolation hooks (hasScopeQuery == true && hasAuthorize == true).
+if [ -d cmd/cake ] && [ -f go.mod ]; then
+  tmp_inspect_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_inspect_dir"' EXIT
+  DATABASE_URL="sqlite:///$tmp_inspect_dir/inspect.sqlite" go run ./cmd/cake inspect --json |
+    check_non_admin_scaffolds
+  echo "scaffold scope check: OK"
 fi
