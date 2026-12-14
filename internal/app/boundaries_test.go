@@ -238,13 +238,13 @@ func TestNonAdminScaffoldsAreTenantScoped(t *testing.T) {
 		t.Fatalf("production app violated scaffold scope gate: %v", err)
 	}
 
-	// Verify both Auth and Tenancy plugins appear in inspect report.
+	// Verify Auth, Tenancy, and Activity plugins appear in inspect report.
 	pluginNames := map[string]bool{}
 	for _, p := range report.Plugins {
 		pluginNames[p.Name] = true
 	}
-	if !pluginNames["Auth"] || !pluginNames["Tenancy"] {
-		t.Fatalf("expected Auth and Tenancy in inspect plugins, got %+v", report.Plugins)
+	if !pluginNames["Auth"] || !pluginNames["Tenancy"] || !pluginNames["Activity"] {
+		t.Fatalf("expected Auth, Tenancy, and Activity in inspect plugins, got %+v", report.Plugins)
 	}
 
 	// 2. Verify tenancy.Scoped passes both Go and shell script gates, and Admin prefix is exempt.

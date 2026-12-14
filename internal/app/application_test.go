@@ -1,6 +1,7 @@
 package app_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -38,6 +40,7 @@ import (
 	"github.com/gocake-dev/gocake/view"
 
 	"github.com/gocake-dev/gocake-saas/internal/app"
+	"github.com/gocake-dev/gocake-saas/plugins/activity"
 	"github.com/gocake-dev/gocake-saas/plugins/auth"
 	"github.com/gocake-dev/gocake-saas/plugins/tenancy"
 	"github.com/gocake-dev/gocake-saas/testutil"
@@ -242,7 +245,7 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		if err := json.Unmarshal([]byte(inspectOut), &report); err != nil {
 			t.Fatalf("%s: invalid inspect JSON: %v\n%s", dialect, err, inspectOut)
 		}
-		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 11 || len(report.Migrations.Pending) != 0 {
+		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 12 || len(report.Migrations.Pending) != 0 {
 			t.Fatalf("%s: unexpected migration state: %+v", dialect, report.Migrations)
 		}
 
@@ -1659,4 +1662,416 @@ func mustPost(t *testing.T, client *http.Client, targetURL string, headers map[s
 		t.Fatalf("read POST %s: %v", targetURL, err)
 	}
 	return resp, string(body)
+}
+
+func TestApplicationActivityE2EMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		testutil.SetDefaultDSN(t, dsn)
+		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
+		t.Cleanup(func() {
+			_ = routing.SetFullBaseURL("")
+		})
+
+		migApp := newTestApp(t, app.WithAppName("Activity SaaS"))
+		migOut := consoletest.NewStubOutput()
+		code, err := console.NewCommandRunner(migApp, "cake").Run(
+			context.Background(),
+			[]string{"cake", "migrations", "migrate", "--no-lock"},
+			console.NewConsoleIo(migOut, consoletest.NewStubOutput(), nil),
+		)
+		if err != nil || code != console.CodeSuccess {
+			t.Fatalf("%s: migrate code=%d err=%v out=%s", dialect, code, err, migOut.Output())
+		}
+		_ = migApp.Close()
+
+		var (
+			clockMu sync.Mutex
+			now     = time.Date(2026, 12, 12, 7, 0, 0, 0, time.UTC)
+		)
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		setClock := func(ts time.Time) {
+			clockMu.Lock()
+			now = ts
+			clockMu.Unlock()
+		}
+
+		memMailer := mailer.NewMemoryTransport()
+		a := newTestApp(t,
+			app.WithAppName("Activity SaaS"),
+			app.WithMailerTransport(memMailer),
+			app.WithDBPollBroker(
+				realtime.WithDBPollInterval(15*time.Millisecond),
+				realtime.WithDBPollRetention(0),
+			),
+			app.WithActivityConfig(activity.Config{
+				Now:             clock,
+				StreamHeartbeat: 25 * time.Millisecond,
+			}),
+		)
+		if a.Activity() == nil {
+			t.Fatal("expected default activity plugin mounted")
+		}
+
+		datasource.Drop("default")
+		ctx := context.Background()
+		if err := a.Bootstrap(ctx); err != nil {
+			t.Fatalf("%s: Bootstrap: %v", dialect, err)
+		}
+		if err := a.InitJobs(); err != nil {
+			t.Fatalf("%s: InitJobs: %v", dialect, err)
+		}
+		if err := a.InitRealtime(ctx); err != nil {
+			t.Fatalf("%s: InitRealtime: %v", dialect, err)
+		}
+
+		if !a.JobRegistry().Has(activity.DailyDigestJobKind) {
+			t.Fatalf("%s: missing %s in job registry", dialect, activity.DailyDigestJobKind)
+		}
+		var hasDigestCron bool
+		for _, cj := range a.JobScheduler().Jobs() {
+			if cj.Name == activity.DailyDigestCronName && cj.Expr == "0 8 * * *" && cj.Kind == activity.DailyDigestJobKind {
+				hasDigestCron = true
+			}
+		}
+		if !hasDigestCron {
+			t.Fatalf("%s: expected daily digest cron schedule, got %+v", dialect, a.JobScheduler().Jobs())
+		}
+
+		srvCfg, err := a.ServerConfig()
+		if err != nil {
+			t.Fatalf("%s: ServerConfig: %v", dialect, err)
+		}
+		srv := httptest.NewServer(cakehttp.NewServer(a, srvCfg, slog.New(slog.DiscardHandler)))
+		defer srv.Close()
+
+		newClient := func(followRedirects bool) *http.Client {
+			jar, jarErr := cookiejar.New(nil)
+			if jarErr != nil {
+				t.Fatal(jarErr)
+			}
+			cl := &http.Client{Jar: jar, Timeout: 5 * time.Second}
+			if !followRedirects {
+				cl.CheckRedirect = func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				}
+			}
+			return cl
+		}
+
+		rawConn, err := datasource.Get("default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := rawConn.(*database.Connection)
+		const base = "http://127.0.0.1"
+
+		registerVerify := func(name, email string) string {
+			t.Helper()
+			cl := newClient(false)
+			_, regHTML := mustGet(t, cl, srv.URL+"/auth/register")
+			mustPostForm(t, cl, srv.URL+"/auth/register", map[string]string{
+				"_csrfToken": extractInputCSRF(t, regHTML),
+				"name":       name,
+				"email":      email,
+				"password":   "super-secret-pass-123",
+			})
+			if _, jErr := jobs.RunAllPending(ctx, conn, a.JobRegistry()); jErr != nil {
+				t.Fatalf("%s: RunAllPending register %s: %v", dialect, email, jErr)
+			}
+			verifyTok := extractLinkToken(t, memMailer.Last().GetBodyText(), base+"/auth/verify?token=")
+			_, verHTML := mustGet(t, cl, srv.URL+"/auth/verify?token="+verifyTok)
+			mustPostForm(t, cl, srv.URL+"/auth/verify", map[string]string{
+				"_csrfToken": extractInputCSRF(t, verHTML),
+				"token":      verifyTok,
+			})
+			u, fErr := a.Auth().UserStore().FindByEmail(ctx, email)
+			if fErr != nil || u == nil {
+				t.Fatalf("%s: FindByEmail(%s): (%+v, %v)", dialect, email, u, fErr)
+			}
+			return u.ID
+		}
+
+		loginUser := func(cl *http.Client, email string) {
+			t.Helper()
+			_, loginHTML := mustGet(t, cl, srv.URL+"/auth/login")
+			resp, _ := mustPostForm(t, cl, srv.URL+"/auth/login", map[string]string{
+				"_csrfToken": extractInputCSRF(t, loginHTML),
+				"email":      email,
+				"password":   "super-secret-pass-123",
+			})
+			if resp.StatusCode != http.StatusFound {
+				t.Fatalf("%s: login %s failed: %d", dialect, email, resp.StatusCode)
+			}
+		}
+
+		userAID := registerVerify("Alice Alpha", "alice-act@example.com")
+		userBID := registerVerify("Bob Beta", "bob-act@example.com")
+		userCID := registerVerify("Carol Member", "carol-act@example.com")
+		memMailer.Reset()
+
+		// Seed two isolated workspaces (alpha owned by Alice, beta owned by Bob),
+		// plus add Carol as a regular RoleMember in Alpha.
+		seeded, err := tenancy.SeedTwoWorkspaces(ctx, conn, userAID, userBID)
+		if err != nil {
+			t.Fatalf("%s: SeedTwoWorkspaces: %v", dialect, err)
+		}
+		if _, err := a.Tenancy().Memberships().Save(ctx, &tenancy.Membership{
+			WorkspaceID: seeded.Alpha.ID,
+			UserID:      userCID,
+			Role:        tenancy.RoleMember,
+		}); err != nil {
+			t.Fatalf("%s: save Carol membership: %v", dialect, err)
+		}
+
+		// Record Beta events 1,2,3 at T-48h (outside digest 24h window), then Alpha event 4 at T-30m.
+		for i := 1; i <= 3; i++ {
+			if err := a.Activity().Record(ctx, seeded.Beta.ID, userBID, "beta.seeded", "obj:"+strconv.Itoa(i), map[string]any{"secret": "beta-only"}); err != nil {
+				t.Fatalf("%s: seed beta event %d: %v", dialect, i, err)
+			}
+		}
+		setClock(time.Date(2026, 12, 14, 7, 30, 0, 0, time.UTC))
+		if err := a.Activity().Record(ctx, seeded.Alpha.ID, userAID, "alpha.seeded", "doc:4", map[string]any{"note": "alpha-initial"}); err != nil {
+			t.Fatalf("%s: seed alpha event 4: %v", dialect, err)
+		}
+
+		// Unauthenticated request to /w/alpha/activity redirects to /auth/login.
+		anonClient := newClient(false)
+		unauthResp, _ := mustGet(t, anonClient, srv.URL+"/w/alpha/activity")
+		if unauthResp.StatusCode != http.StatusFound || !strings.HasPrefix(unauthResp.Header.Get("Location"), base+"/auth/login") {
+			t.Fatalf("%s: unauth /w/alpha/activity = %d Location=%q", dialect, unauthResp.StatusCode, unauthResp.Header.Get("Location"))
+		}
+
+		// Log in Alice (redirects don't need following for SSE; use non-redirect client for login & 404 checks).
+		aliceClient := newClient(false)
+		loginUser(aliceClient, "alice-act@example.com")
+
+		// Cross-tenant isolation: Alice requesting Beta's activity page or SSE stream gets 404 Not Found.
+		betaPageResp, _ := mustGet(t, aliceClient, srv.URL+"/w/beta/activity")
+		if betaPageResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: cross-tenant GET /w/beta/activity = %d, want 404", dialect, betaPageResp.StatusCode)
+		}
+		betaStreamReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/w/beta/activity/stream", nil)
+		betaStreamResp, err := aliceClient.Do(betaStreamReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = betaStreamResp.Body.Close()
+		if betaStreamResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: cross-tenant GET /w/beta/activity/stream = %d, want 404", dialect, betaStreamResp.StatusCode)
+		}
+
+		// Cross-tenant Last-Event-ID replay: sending Last-Event-ID: 0 on Alpha returns ONLY Alpha's events (>=4), NEVER Beta's 1..3.
+		sseReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/w/alpha/activity/stream", nil)
+		sseReq.Header.Set("Last-Event-ID", "0")
+		sseResp, err := aliceClient.Do(sseReq)
+		if err != nil {
+			t.Fatalf("%s: GET /w/alpha/activity/stream: %v", dialect, err)
+		}
+		if sseResp.StatusCode != http.StatusOK || sseResp.Header.Get("Cache-Control") != "no-cache, no-store" {
+			_ = sseResp.Body.Close()
+			t.Fatalf("%s: SSE response status=%d cc=%q", dialect, sseResp.StatusCode, sseResp.Header.Get("Cache-Control"))
+		}
+		sseReader := bufio.NewReader(sseResp.Body)
+		var replayedFrames []string
+		for range 2 {
+			f, readErr := readAppSSEFrame(sseReader)
+			if readErr != nil {
+				_ = sseResp.Body.Close()
+				t.Fatalf("%s: read replayed SSE frame: %v", dialect, readErr)
+			}
+			replayedFrames = append(replayedFrames, f)
+		}
+		joinedReplay := strings.Join(replayedFrames, "\n")
+		if !strings.Contains(joinedReplay, "alpha.seeded") || !strings.Contains(joinedReplay, "auth.login") {
+			_ = sseResp.Body.Close()
+			t.Fatalf("%s: expected alpha.seeded and auth.login in replay, got:\n%s", dialect, joinedReplay)
+		}
+		if strings.Contains(joinedReplay, "beta.seeded") {
+			_ = sseResp.Body.Close()
+			t.Fatalf("%s: cross-tenant Last-Event-ID leaked Beta events:\n%s", dialect, joinedReplay)
+		}
+
+		// Trigger real tenancy action via HTTP (invite Carol/Dave) -> live SSE delivery!
+		_, membersHTML := mustGet(t, aliceClient, srv.URL+"/w/alpha/members")
+		invResp, invBody := mustPostForm(t, aliceClient, srv.URL+"/w/alpha/invites", map[string]string{
+			"_csrfToken": extractInputCSRF(t, membersHTML),
+			"email":      "dave-act@example.com",
+			"role":       tenancy.RoleMember,
+		})
+		if invResp.StatusCode != http.StatusFound {
+			_ = sseResp.Body.Close()
+			t.Fatalf("%s: invite POST = %d body=%s", dialect, invResp.StatusCode, invBody)
+		}
+		inviteFrame, err := readAppSSEFrame(sseReader)
+		if err != nil || !strings.Contains(inviteFrame, "tenancy.invite_created") {
+			_ = sseResp.Body.Close()
+			t.Fatalf("%s: expected live tenancy.invite_created SSE frame, got %q err=%v", dialect, inviteFrame, err)
+		}
+
+		// Cross-hub DBPollBroker test: simulate a second background worker process with its own DB connection + DBPollBroker + Hub.
+		cfgWorker, err := datasource.ParseDSN(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := datasource.SetConfig("app_worker_conn", cfgWorker); err != nil {
+			t.Fatal(err)
+		}
+		rawWorkerConn, err := datasource.Get("app_worker_conn")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workerConn := rawWorkerConn.(*database.Connection)
+		t.Cleanup(func() {
+			datasource.Drop("app_worker_conn")
+			_ = workerConn.Close()
+		})
+		workerBroker, err := realtime.NewDBPollBroker(ctx, workerConn,
+			realtime.WithDBPollInterval(15*time.Millisecond),
+			realtime.WithDBPollRetention(0),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = workerBroker.Close() })
+		workerHub := realtime.NewHub(realtime.WithBroker(workerBroker))
+		t.Cleanup(func() { _ = workerHub.Close() })
+		workerActivity := activity.New(activity.Config{
+			ConnectionName: "app_worker_conn",
+			Hub:            workerHub,
+			Now:            clock,
+		})
+
+		if err := workerActivity.Record(ctx, seeded.Alpha.ID, userAID, "worker.sync_completed", "sync:1", map[string]any{"rows": 42}); err != nil {
+			_ = sseResp.Body.Close()
+			t.Fatalf("%s: workerActivity.Record: %v", dialect, err)
+		}
+		workerFrame, err := readAppSSEFrame(sseReader)
+		_ = sseResp.Body.Close()
+		if err != nil || !strings.Contains(workerFrame, "worker.sync_completed") {
+			t.Fatalf("%s: expected live DBPollBroker frame from worker process, got %q err=%v", dialect, workerFrame, err)
+		}
+
+		// GET /w/alpha/activity renders HTML with CSP nonce, HTMX refresh, and all recorded Alpha events (zero Beta events).
+		actResp, actHTML := mustGet(t, aliceClient, srv.URL+"/w/alpha/activity")
+		if actResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: GET /w/alpha/activity = %d body=%s", dialect, actResp.StatusCode, actHTML)
+		}
+		if actResp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: activity page Cache-Control = %q, want no-store", dialect, actResp.Header.Get("Cache-Control"))
+		}
+		actCSP := actResp.Header.Get("Content-Security-Policy")
+		actNonceMatch := scriptNonceRe.FindStringSubmatch(actHTML)
+		if len(actNonceMatch) != 2 || !strings.Contains(actCSP, "'nonce-"+html.UnescapeString(actNonceMatch[1])+"'") {
+			t.Fatalf("%s: missing matching CSP nonce on /w/alpha/activity: csp=%q", dialect, actCSP)
+		}
+		for _, wantVerb := range []string{"alpha.seeded", "auth.login", "tenancy.invite_created", "worker.sync_completed"} {
+			if !strings.Contains(actHTML, wantVerb) {
+				t.Fatalf("%s: /w/alpha/activity missing %q:\n%s", dialect, wantVerb, actHTML)
+			}
+		}
+		if strings.Contains(actHTML, "beta.seeded") {
+			t.Fatalf("%s: /w/alpha/activity leaked Beta event:\n%s", dialect, actHTML)
+		}
+
+		// Daily digest cron test: drain pending invite mail first, then enqueue activity.daily_digest at 08:00 UTC.
+		if _, err := jobs.RunAllPending(ctx, conn, a.JobRegistry()); err != nil {
+			t.Fatalf("%s: drain invite mail: %v", dialect, err)
+		}
+		memMailer.Reset()
+		setClock(time.Date(2026, 12, 14, 8, 0, 0, 0, time.UTC))
+
+		if _, err := a.JobQueue().Enqueue(ctx, activity.DailyDigestJobKind, struct{}{}); err != nil {
+			t.Fatalf("%s: Enqueue daily digest: %v", dialect, err)
+		}
+		processed, err := jobs.RunAllPending(ctx, conn, a.JobRegistry())
+		if err != nil || processed != 2 {
+			t.Fatalf("%s: RunAllPending digest = (%d, %v), want (2, nil)", dialect, processed, err)
+		}
+		memMailer.AssertCount(t, 1)
+		digestMsg := memMailer.Last()
+		digestTo := digestMsg.GetTo()
+		if len(digestTo) != 1 || digestTo["alice-act@example.com"] == "" {
+			t.Fatalf("%s: expected digest sent ONLY to Alice (Alpha owner), got %+v", dialect, digestTo)
+		}
+		if !strings.Contains(digestMsg.GetBodyHtml(), "tenancy.invite_created") || strings.Contains(digestMsg.GetBodyHtml(), "beta.seeded") {
+			t.Fatalf("%s: unexpected digest HTML content:\n%s", dialect, digestMsg.GetBodyHtml())
+		}
+
+		// Close the primary test app cleanly before spinning up shortApp on the same DSN.
+		srv.Close()
+		if err := a.Close(); err != nil {
+			t.Fatalf("%s: a.Close: %v", dialect, err)
+		}
+
+		// StreamMaxLifetime cap test on full app shell (150ms).
+		shortApp := newTestApp(t,
+			app.WithAppName("Short Stream"),
+			app.WithMailerTransport(memMailer),
+			app.WithActivityConfig(activity.Config{
+				StreamMaxLifetime: 150 * time.Millisecond,
+				StreamHeartbeat:   20 * time.Millisecond,
+			}),
+		)
+		if err := shortApp.Bootstrap(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := shortApp.InitRealtime(ctx); err != nil {
+			t.Fatal(err)
+		}
+		shortCfg, err := shortApp.ServerConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		shortSrv := httptest.NewServer(cakehttp.NewServer(shortApp, shortCfg, slog.New(slog.DiscardHandler)))
+		defer shortSrv.Close()
+
+		shortClient := newClient(false)
+		_, shortLoginHTML := mustGet(t, shortClient, shortSrv.URL+"/auth/login")
+		loginPost, _ := mustPostForm(t, shortClient, shortSrv.URL+"/auth/login", map[string]string{
+			"_csrfToken": extractInputCSRF(t, shortLoginHTML),
+			"email":      "alice-act@example.com",
+			"password":   "super-secret-pass-123",
+		})
+		if loginPost.StatusCode != http.StatusFound {
+			t.Fatalf("%s: shortApp login = %d", dialect, loginPost.StatusCode)
+		}
+		start := time.Now()
+		capReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, shortSrv.URL+"/w/alpha/activity/stream", nil)
+		capResp, err := shortClient.Do(capReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, readErr := io.ReadAll(capResp.Body)
+		_ = capResp.Body.Close()
+		elapsed := time.Since(start)
+		if readErr != nil {
+			t.Fatalf("%s: capped stream read error: %v", dialect, readErr)
+		}
+		if elapsed < 100*time.Millisecond || elapsed > 2*time.Second {
+			t.Fatalf("%s: capped stream elapsed = %v, want ~150ms", dialect, elapsed)
+		}
+	})
+}
+
+func readAppSSEFrame(r *bufio.Reader) (string, error) {
+	var b strings.Builder
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return b.String(), err
+		}
+		if strings.HasPrefix(line, ":") {
+			_, _ = r.ReadString('\n')
+			continue
+		}
+		b.WriteString(line)
+		if line == "\n" && b.Len() > 1 {
+			return b.String(), nil
+		}
+	}
 }

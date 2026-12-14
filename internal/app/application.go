@@ -30,6 +30,7 @@ import (
 	"github.com/gocake-dev/gocake/utility"
 	"github.com/gocake-dev/gocake/view"
 
+	"github.com/gocake-dev/gocake-saas/plugins/activity"
 	"github.com/gocake-dev/gocake-saas/plugins/auth"
 	"github.com/gocake-dev/gocake-saas/plugins/tenancy"
 	"github.com/gocake-dev/gocake-saas/templates"
@@ -158,6 +159,14 @@ func WithTenancyConfig(cfg tenancy.Config) Option {
 	}
 }
 
+// WithActivityConfig overrides the default configuration passed to plugins/activity.
+func WithActivityConfig(cfg activity.Config) Option {
+	return func(a *Application) {
+		cp := cfg
+		a.activityConfig = &cp
+	}
+}
+
 // Application is the GoCake SaaS HTTP & console application shell.
 type Application struct {
 	*cakehttp.BaseApplication
@@ -183,6 +192,8 @@ type Application struct {
 	authPlugin       *auth.Plugin
 	tenancyConfig    *tenancy.Config
 	tenancyPlugin    *tenancy.Plugin
+	activityConfig   *activity.Config
+	activityPlugin   *activity.Plugin
 
 	jobRegistry  *jobs.Registry
 	jobConn      *database.Connection
@@ -232,6 +243,15 @@ var (
 	_ routing.RoutesPlugin      = (*tenancy.Plugin)(nil)
 	_ cakehttp.MiddlewarePlugin = (*tenancy.Plugin)(nil)
 	_ tenancy.UserDirectory     = (*auth.Plugin)(nil)
+
+	_ core.Plugin          = (*activity.Plugin)(nil)
+	_ MigrationsPlugin     = (*activity.Plugin)(nil)
+	_ TemplatesPlugin      = (*activity.Plugin)(nil)
+	_ ControllersPlugin    = (*activity.Plugin)(nil)
+	_ JobsPlugin           = (*activity.Plugin)(nil)
+	_ RealtimePlugin       = (*activity.Plugin)(nil)
+	_ routing.RoutesPlugin = (*activity.Plugin)(nil)
+	_ activity.Audit       = (*activity.Plugin)(nil)
 )
 
 // New constructs an Application with embedded assets, embedded templates,
@@ -300,9 +320,12 @@ func New(opts ...Option) (*Application, error) {
 	if err := app.mountDefaultTenancyPlugin(); err != nil {
 		return nil, err
 	}
+	if err := app.mountDefaultActivityPlugin(); err != nil {
+		return nil, err
+	}
 
 	for _, p := range app.pendingPlugins {
-		if p.Name() == auth.PluginName || p.Name() == tenancy.PluginName {
+		if p.Name() == auth.PluginName || p.Name() == tenancy.PluginName || p.Name() == activity.PluginName {
 			continue
 		}
 		if err := app.AddPlugin(p); err != nil {
@@ -343,6 +366,19 @@ func (a *Application) mountDefaultAuthPlugin() error {
 	}
 	if cfg.Transport == nil && cfg.TransportFunc == nil {
 		cfg.TransportFunc = a.MailerTransport
+	}
+	customAudit := cfg.Audit
+	cfg.Audit = func(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
+		var firstErr error
+		if err := a.recordAuthAudit(ctx, wsID, actorID, verb, object, meta); err != nil {
+			firstErr = err
+		}
+		if customAudit != nil {
+			if err := customAudit(ctx, wsID, actorID, verb, object, meta); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
 	}
 	authPlug := auth.New(cfg)
 	a.authPlugin = authPlug
@@ -393,10 +429,102 @@ func (a *Application) mountDefaultTenancyPlugin() error {
 	if cfg.JobQueue == nil && cfg.JobQueueFunc == nil {
 		cfg.JobQueueFunc = a.JobQueue
 	}
+	customAudit := cfg.Audit
+	cfg.Audit = func(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
+		var firstErr error
+		if err := a.recordTenancyAudit(ctx, wsID, actorID, verb, object, meta); err != nil {
+			firstErr = err
+		}
+		if customAudit != nil {
+			if err := customAudit(ctx, wsID, actorID, verb, object, meta); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	}
 	tenancyPlug := tenancy.New(cfg)
 	a.tenancyPlugin = tenancyPlug
 	if err := a.AddPlugin(tenancyPlug); err != nil {
 		return fmt.Errorf("plugin %s: %w", tenancyPlug.Name(), err)
+	}
+	return nil
+}
+
+func (a *Application) mountDefaultActivityPlugin() error {
+	for _, p := range a.pendingPlugins {
+		if p.Name() == activity.PluginName {
+			if ap, ok := p.(*activity.Plugin); ok {
+				a.activityPlugin = ap
+			}
+			if err := a.AddPlugin(p); err != nil {
+				return fmt.Errorf("plugin %s: %w", p.Name(), err)
+			}
+			return nil
+		}
+	}
+
+	var cfg activity.Config
+	if a.activityConfig != nil {
+		cfg = *a.activityConfig
+	}
+	if cfg.FromName == "" {
+		cfg.FromName = a.appName
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = a.logger
+	}
+	if cfg.CurrentUserID == nil {
+		cfg.CurrentUserID = auth.CurrentUserID
+	}
+	if cfg.CurrentUserIDFromRequest == nil {
+		cfg.CurrentUserIDFromRequest = auth.CurrentUserIDFromRequest
+	}
+	if cfg.Tenant == nil {
+		cfg.Tenant = func(ctx context.Context) (string, string, string, bool) {
+			ws, mem, ok := tenancy.CurrentWorkspace(ctx)
+			if !ok || ws == nil {
+				return "", "", "", false
+			}
+			role := ""
+			if mem != nil {
+				role = mem.Role
+			}
+			return ws.ID, ws.Slug, role, true
+		}
+	}
+	if cfg.TenantFromRequest == nil {
+		cfg.TenantFromRequest = func(req *cakehttp.ServerRequest) (string, string, string, bool) {
+			ws, mem, ok := tenancy.CurrentFromRequest(req)
+			if !ok || ws == nil {
+				return "", "", "", false
+			}
+			role := ""
+			if mem != nil {
+				role = mem.Role
+			}
+			return ws.ID, ws.Slug, role, true
+		}
+	}
+	if cfg.IsMember == nil && a.tenancyPlugin != nil {
+		cfg.IsMember = a.tenancyPlugin.IsMember
+	}
+	if cfg.WorkspaceDigestTargets == nil {
+		cfg.WorkspaceDigestTargets = a.workspaceDigestTargets
+	}
+	if cfg.Hub == nil && cfg.HubFunc == nil {
+		cfg.HubFunc = a.Hub
+	}
+	if cfg.Transport == nil && cfg.TransportFunc == nil {
+		cfg.TransportFunc = a.MailerTransport
+	}
+	if cfg.JobQueue == nil && cfg.JobQueueFunc == nil {
+		cfg.JobQueueFunc = a.JobQueue
+	}
+
+	activityPlug := activity.New(cfg)
+	a.activityPlugin = activityPlug
+	if err := a.AddPlugin(activityPlug); err != nil {
+		return fmt.Errorf("plugin %s: %w", activityPlug.Name(), err)
 	}
 	return nil
 }
@@ -411,6 +539,93 @@ func (a *Application) Auth() *auth.Plugin {
 // non-*tenancy.Plugin plugin under the Tenancy name.
 func (a *Application) Tenancy() *tenancy.Plugin {
 	return a.tenancyPlugin
+}
+
+// Activity returns the mounted activity plugin instance, or nil if replaced by a
+// non-*activity.Plugin plugin under the Activity name.
+func (a *Application) Activity() *activity.Plugin {
+	return a.activityPlugin
+}
+
+func (a *Application) recordTenancyAudit(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
+	if a.activityPlugin == nil {
+		return nil
+	}
+	return a.activityPlugin.Record(ctx, wsID, actorID, verb, object, meta)
+}
+
+func (a *Application) recordAuthAudit(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
+	if a.activityPlugin == nil {
+		return nil
+	}
+	if strings.TrimSpace(wsID) != "" {
+		return a.activityPlugin.Record(ctx, wsID, actorID, verb, object, meta)
+	}
+	uid := strings.TrimSpace(actorID)
+	if uid == "" || a.tenancyPlugin == nil {
+		return nil
+	}
+	workspaces, err := a.tenancyPlugin.Store().ListWorkspacesForUser(ctx, uid)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, uw := range workspaces {
+		if recErr := a.activityPlugin.Record(ctx, uw.Workspace.ID, uid, verb, object, meta); recErr != nil {
+			errs = append(errs, recErr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (a *Application) workspaceDigestTargets(ctx context.Context) ([]activity.DigestWorkspace, error) {
+	if a.tenancyPlugin == nil || a.authPlugin == nil {
+		return nil, nil
+	}
+	wsTbl := a.tenancyPlugin.Workspaces()
+	workspaces, err := wsTbl.Find().OrderByAsc(wsTbl.AliasField("name")).All(ctx)
+	if err != nil || len(workspaces) == 0 {
+		return nil, err
+	}
+	memTbl := a.tenancyPlugin.Memberships()
+	mems, err := memTbl.Find().
+		Where(map[string]any{memTbl.AliasField("role") + " IN": []string{tenancy.RoleOwner, tenancy.RoleAdmin}}).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	emailByUser := make(map[string]string)
+	recipientsByWS := make(map[string][]string)
+	for _, m := range mems {
+		email, cached := emailByUser[m.UserID]
+		if !cached {
+			resolved, lookupErr := a.authPlugin.EmailByID(ctx, m.UserID)
+			if lookupErr != nil {
+				if errors.Is(lookupErr, auth.ErrUserNotFound) {
+					emailByUser[m.UserID] = ""
+					continue
+				}
+				return nil, lookupErr
+			}
+			email = resolved
+			emailByUser[m.UserID] = email
+		}
+		if strings.TrimSpace(email) != "" {
+			recipientsByWS[m.WorkspaceID] = append(recipientsByWS[m.WorkspaceID], email)
+		}
+	}
+
+	out := make([]activity.DigestWorkspace, 0, len(workspaces))
+	for _, ws := range workspaces {
+		out = append(out, activity.DigestWorkspace{
+			ID:         ws.ID,
+			Slug:       ws.Slug,
+			Name:       ws.Name,
+			Recipients: recipientsByWS[ws.ID],
+		})
+	}
+	return out, nil
 }
 
 func (a *Application) connectBaseRoutes() {
