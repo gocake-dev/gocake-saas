@@ -1,0 +1,898 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/gocake-dev/gocake/cakeerror"
+	"github.com/gocake-dev/gocake/cakehttp"
+	"github.com/gocake-dev/gocake/command"
+	"github.com/gocake-dev/gocake/console"
+	"github.com/gocake-dev/gocake/controller"
+	"github.com/gocake-dev/gocake/core"
+	"github.com/gocake-dev/gocake/database"
+	"github.com/gocake-dev/gocake/datasource"
+	"github.com/gocake-dev/gocake/event"
+	"github.com/gocake-dev/gocake/jobs"
+	"github.com/gocake-dev/gocake/mailer"
+	"github.com/gocake-dev/gocake/migrations"
+	"github.com/gocake-dev/gocake/realtime"
+	"github.com/gocake-dev/gocake/routing"
+	"github.com/gocake-dev/gocake/utility"
+	"github.com/gocake-dev/gocake/view"
+
+	"github.com/gocake-dev/gocake-saas/templates"
+	"github.com/gocake-dev/gocake-saas/webroot"
+
+	// Register SQLite, MySQL/MariaDB, and PostgreSQL database drivers.
+	_ "github.com/gocake-dev/gocake/database"
+)
+
+const (
+	defaultAppName               = "GoCake SaaS"
+	realtimeEventsMigrationID    = int64(20260103000000)
+	defaultTrustedProxyLookups   = "TRUSTED_PROXIES"
+	defaultDevEmbeddedWorkerFlag = "EMBEDDED_WORKER"
+)
+
+// Option configures an Application constructed by New.
+type Option func(*Application)
+
+// WithAppName sets the display name passed to controllers and templates.
+func WithAppName(name string) Option {
+	return func(a *Application) {
+		if strings.TrimSpace(name) != "" {
+			a.appName = name
+		}
+	}
+}
+
+// WithLogger sets the structured logger used by HTTP, health, jobs, and realtime.
+func WithLogger(logger *slog.Logger) Option {
+	return func(a *Application) {
+		if logger != nil {
+			a.logger = logger
+		}
+	}
+}
+
+// WithPlugins registers one or more core.Plugin instances during New.
+func WithPlugins(plugins ...core.Plugin) Option {
+	return func(a *Application) {
+		for _, p := range plugins {
+			if p != nil {
+				a.pendingPlugins = append(a.pendingPlugins, p)
+			}
+		}
+	}
+}
+
+// WithCSRFExemptPaths adds exact request paths (such as webhook endpoints)
+// exempted from both CSRF and CrossOriginProtection checks.
+func WithCSRFExemptPaths(paths ...string) Option {
+	return func(a *Application) {
+		a.AddCSRFExemptPaths(paths...)
+	}
+}
+
+// WithTrustedOrigins adds allowed cross-origin origins ("scheme://host[:port]")
+// for CrossOriginProtectionMiddleware.
+func WithTrustedOrigins(origins ...string) Option {
+	return func(a *Application) {
+		a.trustedOrigins = append(a.trustedOrigins, origins...)
+	}
+}
+
+// WithMailerTransport injects an explicit mailer.Transport (such as
+// mailer.NewMemoryTransport() in tests), bypassing MAILER_URL resolution.
+func WithMailerTransport(tr mailer.Transport) Option {
+	return func(a *Application) {
+		a.mailerTransport = tr
+		a.customMailer = tr != nil
+	}
+}
+
+// WithDBPollBroker configures realtime.Hub to use realtime.DBPollBroker
+// backed by the default SQL connection instead of the single-node MemoryBroker.
+func WithDBPollBroker(opts ...realtime.DBPollOption) Option {
+	return func(a *Application) {
+		a.useDBPoll = true
+		a.dbPollOpts = append(a.dbPollOpts, opts...)
+	}
+}
+
+// WithSecuritySalt injects an explicit security salt without relying on
+// SECURITY_SALT or dev fallback salt files.
+func WithSecuritySalt(salt string) Option {
+	return func(a *Application) {
+		if trimmed := strings.TrimSpace(salt); trimmed != "" {
+			a.securitySalt = trimmed
+			a.customSalt = true
+		}
+	}
+}
+
+// WithOptionalSecuritySalt allows constructing and bootstrapping an Application
+// for non-serving CLI commands (such as inspect, routes, dev launcher, or
+// migrations) when SECURITY_SALT is unset and DEBUG=false, without creating
+// tmp/security-salt.
+func WithOptionalSecuritySalt() Option {
+	return func(a *Application) {
+		a.allowMissingSalt = true
+	}
+}
+
+// WithSessionHandler configures the HTTP session store used by ServerConfig.
+func WithSessionHandler(handler cakehttp.SessionHandler) Option {
+	return func(a *Application) {
+		if handler != nil {
+			a.sessionHandler = handler
+		}
+	}
+}
+
+// Application is the GoCake SaaS HTTP & console application shell.
+type Application struct {
+	*cakehttp.BaseApplication
+
+	appName          string
+	debug            bool
+	logger           *slog.Logger
+	routes           *routing.RouteCollection
+	controllers      *controller.Factory
+	templates        *view.Templates
+	migrations       *migrations.Source
+	transportFactory *mailer.TransportFactoryStore
+	mailerTransport  mailer.Transport
+	customMailer     bool
+
+	securitySalt     string
+	customSalt       bool
+	allowMissingSalt bool
+	fullBaseURL      string
+	configuredDB     bool
+	sessionHandler   cakehttp.SessionHandler
+
+	jobRegistry  *jobs.Registry
+	jobConn      *database.Connection
+	jobQueue     *jobs.Queue
+	jobWorker    *jobs.Worker
+	jobScheduler *jobs.Scheduler
+
+	hub        *realtime.Hub
+	useDBPoll  bool
+	dbPollOpts []realtime.DBPollOption
+
+	csrfExemptPaths map[string]bool
+	trustedOrigins  []string
+	crossOriginMW   *cakehttp.CrossOriginProtectionMiddleware
+
+	pendingPlugins   []core.Plugin
+	wiredBootstrap   map[string]bool
+	wiredEvents      map[string]bool
+	wiredMigrations  map[string]bool
+	wiredTemplates   map[string]bool
+	wiredControllers map[string]bool
+	wiredRoutes      map[string]bool
+	wiredJobs        map[string]bool
+	wiredRealtime    map[string]bool
+}
+
+var (
+	_ cakehttp.Application            = (*Application)(nil)
+	_ cakehttp.BootstrapApplication   = (*Application)(nil)
+	_ console.Application             = (*Application)(nil)
+	_ console.RouteCollectionProvider = (*Application)(nil)
+	_ controller.FactoryProvider      = (*Application)(nil)
+)
+
+// New constructs an Application with embedded assets, embedded templates,
+// default Home routing, framework migrations, job registry, and optional plugins.
+func New(opts ...Option) (*Application, error) {
+	view.RegisterViewClass("App", appHTMLView{})
+
+	debug := parseEnvBool(os.Getenv("DEBUG"))
+	routes := routing.NewRouteCollection()
+	tmpl := view.NewTemplates(templates.FS, debug)
+	controllers := controller.NewFactory().SetTemplates(tmpl)
+
+	app := &Application{
+		BaseApplication:  cakehttp.NewBaseApplication("", nil, controllers),
+		appName:          defaultAppName,
+		debug:            debug,
+		logger:           slog.Default(),
+		routes:           routes,
+		controllers:      controllers,
+		templates:        tmpl,
+		migrations:       migrations.NewSource(),
+		transportFactory: mailer.NewTransportFactoryStore(),
+		jobRegistry:      jobs.NewRegistry(),
+		csrfExemptPaths:  map[string]bool{},
+		wiredBootstrap:   map[string]bool{},
+		wiredEvents:      map[string]bool{},
+		wiredMigrations:  map[string]bool{},
+		wiredTemplates:   map[string]bool{},
+		wiredControllers: map[string]bool{},
+		wiredRoutes:      map[string]bool{},
+		wiredJobs:        map[string]bool{},
+		wiredRealtime:    map[string]bool{},
+	}
+
+	for _, opt := range opts {
+		if opt != nil {
+			opt(app)
+		}
+	}
+
+	if !app.allowMissingSalt {
+		if err := app.ensureSecuritySaltConfigured(); err != nil {
+			return nil, err
+		}
+	}
+
+	crossOrigin, err := app.buildCrossOriginMiddleware()
+	if err != nil {
+		return nil, err
+	}
+	app.crossOriginMW = crossOrigin
+
+	controllers.Register("Home", func() controller.Controller {
+		return &HomeController{AppName: app.appName}
+	})
+
+	app.connectBaseRoutes()
+	app.registerFrameworkMigrations()
+
+	for _, p := range app.pendingPlugins {
+		if err := app.AddPlugin(p); err != nil {
+			return nil, fmt.Errorf("plugin %s: %w", p.Name(), err)
+		}
+	}
+	app.pendingPlugins = nil
+
+	app.wireStaticPluginHooks()
+	return app, nil
+}
+
+func (a *Application) connectBaseRoutes() {
+	b := routing.NewRouteBuilder(a.routes, "/", nil)
+	b.SetRouteClass(routing.DashedRouteClass)
+	b.Connect("/", map[string]string{
+		"controller": "Home",
+		"action":     "index",
+	}, routing.RouteOptions{Name: "home"})
+}
+
+func (a *Application) registerFrameworkMigrations() {
+	jobs.RegisterMigrations(a.migrations)
+	// realtime.MigrationVersion and jobs.CronLocksMigrationVersion both use
+	// 20260102000000 upstream, so register CreateRealtimeEventsTable under
+	// 20260103000000 on the unified application migration source.
+	a.migrations.Add(realtimeEventsMigrationID, &realtime.CreateRealtimeEventsTable{})
+}
+
+// AddCSRFExemptPaths registers exact paths (e.g. "/webhooks/stripe") exempted
+// from both CSRF and CrossOriginProtection checks.
+func (a *Application) AddCSRFExemptPaths(paths ...string) {
+	for _, p := range paths {
+		if p != "" && strings.HasPrefix(p, "/") {
+			a.csrfExemptPaths[p] = true
+		}
+	}
+}
+
+// SetSessionHandler configures the HTTP session store used by ServerConfig.
+func (a *Application) SetSessionHandler(handler cakehttp.SessionHandler) {
+	a.sessionHandler = handler
+}
+
+// Logger returns the application's structured logger.
+func (a *Application) Logger() *slog.Logger {
+	return a.logger
+}
+
+// RouteCollection returns the application's route collection for console tooling.
+func (a *Application) RouteCollection() *routing.RouteCollection {
+	return a.routes
+}
+
+// ControllerFactory returns the application's controller factory for `cake inspect`.
+func (a *Application) ControllerFactory() *controller.Factory {
+	return a.controllers
+}
+
+// Templates returns the application's template loader.
+func (a *Application) Templates() *view.Templates {
+	return a.templates
+}
+
+// Migrations returns the application's migration source.
+func (a *Application) Migrations() *migrations.Source {
+	return a.migrations
+}
+
+// JobRegistry returns the application's background job handler registry.
+func (a *Application) JobRegistry() *jobs.Registry {
+	return a.jobRegistry
+}
+
+// JobQueue returns the database-backed background job queue (populated after Bootstrap).
+func (a *Application) JobQueue() *jobs.Queue {
+	return a.jobQueue
+}
+
+// JobWorker returns the background job worker (populated after Bootstrap).
+func (a *Application) JobWorker() *jobs.Worker {
+	return a.jobWorker
+}
+
+// JobScheduler returns the distributed cron scheduler (populated after Bootstrap).
+func (a *Application) JobScheduler() *jobs.Scheduler {
+	return a.jobScheduler
+}
+
+// Hub returns the realtime pub/sub hub (populated after InitRealtime).
+func (a *Application) Hub() *realtime.Hub {
+	return a.hub
+}
+
+// MailerTransport returns the configured mailer transport (populated after Bootstrap).
+func (a *Application) MailerTransport() mailer.Transport {
+	return a.mailerTransport
+}
+
+// TransportFactory returns the application's mailer transport factory store.
+func (a *Application) TransportFactory() *mailer.TransportFactoryStore {
+	return a.transportFactory
+}
+
+// ServerConfig returns the HTTP server configuration parsed from environment
+// variables, including TRUSTED_PROXIES via cakehttp.ParseTrustedProxies and any
+// configured SessionHandler.
+func (a *Application) ServerConfig() (cakehttp.ServerConfig, error) {
+	cfg, err := cakehttp.ServerConfigFromEnv(os.LookupEnv)
+	if err != nil {
+		return cakehttp.ServerConfig{}, err
+	}
+	if raw := os.Getenv(defaultTrustedProxyLookups); strings.TrimSpace(raw) != "" {
+		prefixes, err := cakehttp.ParseTrustedProxies(raw)
+		if err != nil {
+			return cakehttp.ServerConfig{}, fmt.Errorf("%s: %w", defaultTrustedProxyLookups, err)
+		}
+		cfg.TrustedProxies = prefixes
+	}
+	if a.sessionHandler != nil {
+		cfg.Session.Handler = a.sessionHandler
+	}
+	return cfg, nil
+}
+
+// Bootstrap configures security salt, base URL, database connection, mailer
+// transport, cross-origin protection, plugin services/bootstrap hooks, and jobs.
+// Realtime hub initialization is intentionally deferred to InitRealtime so CLI
+// commands such as `cake migrations migrate` can run against a fresh database.
+func (a *Application) Bootstrap(ctx context.Context) error {
+	salt, err := a.resolveSecuritySalt()
+	if err != nil {
+		return err
+	}
+	if salt != "" {
+		utility.SetSalt(salt)
+	}
+
+	baseURLEnv := "APP_FULL_BASE_URL"
+	baseURL := os.Getenv("APP_FULL_BASE_URL")
+	if baseURL == "" {
+		if fallback := os.Getenv("APP_BASE_URL"); fallback != "" {
+			baseURL = fallback
+			baseURLEnv = "APP_BASE_URL"
+		}
+	}
+	if err := routing.SetFullBaseURL(baseURL); err != nil {
+		return fmt.Errorf("%s: %w", baseURLEnv, err)
+	}
+	a.fullBaseURL = baseURL
+
+	if err := a.configureDatabase(); err != nil {
+		return err
+	}
+	if err := a.configureMailer(); err != nil {
+		return err
+	}
+
+	crossOrigin, err := a.buildCrossOriginMiddleware()
+	if err != nil {
+		return err
+	}
+	a.crossOriginMW = crossOrigin
+
+	if err := a.BaseApplication.Bootstrap(ctx); err != nil {
+		return err
+	}
+
+	a.wireStaticPluginHooks()
+	return a.initJobHandles()
+}
+
+// InitJobs initializes the DB-backed jobs Queue, Worker, and Scheduler and runs
+// RegisterJobs hooks once per loaded plugin.
+func (a *Application) InitJobs() error {
+	return a.initJobs()
+}
+
+// PluginBootstrap runs BootstrapPlugin and EventsPlugin hooks once per loaded
+// plugin, wires static hooks for any plugins added during bootstrap, and
+// initializes background job registrations.
+func (a *Application) PluginBootstrap(ctx context.Context) error {
+	// Ensure container (and plugin Services hooks) exist before Bootstrap/RegisterJobs.
+	_ = a.ContainerContext(ctx)
+	err := forEachPluginHook(a.Plugins(), core.HookBootstrap, a.wiredBootstrap, func(p core.Plugin) error {
+		bp, ok := p.(core.BootstrapPlugin)
+		if !ok {
+			return nil
+		}
+		if err := bp.Bootstrap(ctx, a.Plugins()); err != nil {
+			return fmt.Errorf("plugin %s: bootstrap: %w", p.Name(), err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	_ = forEachPluginHook(a.Plugins(), core.HookEvents, a.wiredEvents, func(p core.Plugin) error {
+		if ep, ok := p.(event.EventsPlugin); ok {
+			ep.Events(a.EventManager())
+		}
+		return nil
+	})
+	a.wireStaticPluginHooks()
+	return a.initJobs()
+}
+
+// InitRealtime initializes the realtime Hub (using DBPollBroker when configured
+// via WithDBPollBroker or REALTIME_BROKER=dbpoll, otherwise MemoryBroker) and
+// runs RegisterRealtime hooks for loaded plugins.
+func (a *Application) InitRealtime(ctx context.Context) error {
+	if a.hub == nil {
+		useDBPoll := a.useDBPoll || strings.EqualFold(strings.TrimSpace(os.Getenv("REALTIME_BROKER")), "dbpoll")
+		if useDBPoll {
+			conn, err := a.dbConnection()
+			if err != nil {
+				return err
+			}
+			opts := append([]realtime.DBPollOption{realtime.WithDBPollLogger(a.logger)}, a.dbPollOpts...)
+			broker, err := realtime.NewDBPollBroker(ctx, conn, opts...)
+			if err != nil {
+				return err
+			}
+			a.hub = realtime.NewHub(realtime.WithBroker(broker), realtime.WithLogger(a.logger))
+		} else {
+			a.hub = realtime.NewHub(realtime.WithBroker(realtime.NewMemoryBroker()), realtime.WithLogger(a.logger))
+		}
+	}
+	return pluginRealtime(a.Plugins(), a.hub, a.wiredRealtime)
+}
+
+func (a *Application) hasDevSaltFallback() bool {
+	return a.debug || strings.TrimSpace(os.Getenv("GOCAKE_DEV_PORT")) != ""
+}
+
+func (a *Application) ensureSecuritySaltConfigured() error {
+	if a.customSalt || strings.TrimSpace(os.Getenv("SECURITY_SALT")) != "" || a.hasDevSaltFallback() {
+		return nil
+	}
+	return errors.New("security salt: SECURITY_SALT must be set when DEBUG is false")
+}
+
+func (a *Application) resolveSecuritySalt() (string, error) {
+	if a.customSalt {
+		return a.securitySalt, nil
+	}
+	if env := strings.TrimSpace(os.Getenv("SECURITY_SALT")); env != "" {
+		return env, nil
+	}
+	if a.hasDevSaltFallback() {
+		salt, err := utility.LoadOrCreateDevSalt("tmp/security-salt")
+		if err != nil {
+			return "", fmt.Errorf("security salt: %w", err)
+		}
+		return salt, nil
+	}
+	if a.allowMissingSalt {
+		return "", nil
+	}
+	return "", errors.New("security salt: SECURITY_SALT must be set when DEBUG is false")
+}
+
+func (a *Application) buildCrossOriginMiddleware() (*cakehttp.CrossOriginProtectionMiddleware, error) {
+	return cakehttp.NewCrossOriginProtectionMiddleware(cakehttp.CrossOriginProtectionConfig{
+		TrustedOrigins: slices.Clone(a.trustedOrigins),
+		SkipCheck:      a.shouldSkipCSRF,
+	})
+}
+
+func (a *Application) configureDatabase() error {
+	if slices.Contains(datasource.Configured(), "default") {
+		return nil
+	}
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		tmpDir, err := filepath.Abs("tmp")
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+			return err
+		}
+		dsn = "sqlite:///" + filepath.Join(tmpDir, "dev.sqlite")
+	}
+	cfg, err := datasource.ParseDSN(dsn)
+	if err != nil {
+		return fmt.Errorf("DATABASE_URL: %w", err)
+	}
+	if err := datasource.SetConfig("default", cfg); err != nil {
+		return err
+	}
+	a.configuredDB = true
+	return nil
+}
+
+func (a *Application) configureMailer() error {
+	if a.customMailer && a.mailerTransport != nil {
+		a.transportFactory.Drop("default")
+		return a.transportFactory.SetConfig("default", a.mailerTransport)
+	}
+
+	if mailURL := strings.TrimSpace(os.Getenv("MAILER_URL")); mailURL != "" {
+		a.transportFactory.Drop("default")
+		if err := a.transportFactory.SetConfig("default", mailURL); err != nil {
+			return fmt.Errorf("MAILER_URL: %w", err)
+		}
+		tr, err := a.transportFactory.Get("default")
+		if err != nil {
+			return fmt.Errorf("MAILER_URL: %w", err)
+		}
+		a.mailerTransport = tr
+		return nil
+	}
+
+	tr := mailer.NewDebugTransport()
+	a.transportFactory.Drop("default")
+	if err := a.transportFactory.SetConfig("default", tr); err != nil {
+		return err
+	}
+	a.mailerTransport = tr
+	return nil
+}
+
+func (a *Application) wireStaticPluginHooks() {
+	plugins := a.Plugins()
+	pluginTemplates(plugins, a.templates, a.wiredTemplates)
+	pluginControllers(plugins, a.controllers, a.wiredControllers)
+	pluginMigrations(plugins, a.migrations, a.wiredMigrations)
+	pluginRoutes(plugins, routing.NewRouteBuilder(a.routes, "/", nil), a.wiredRoutes)
+}
+
+func (a *Application) initJobHandles() error {
+	conn, err := a.dbConnection()
+	if err != nil {
+		return err
+	}
+
+	if a.jobConn != conn {
+		a.jobConn = conn
+		a.jobQueue = jobs.NewQueue(conn)
+		a.jobScheduler = jobs.NewScheduler(conn, a.jobQueue, jobs.WithSchedulerLogger(a.logger))
+		a.jobWorker = jobs.NewWorker(conn, a.jobRegistry, jobs.WithLogger(a.logger))
+	}
+	if !a.jobRegistry.Has(mailer.SendJobKind) {
+		mailer.RegisterJob(a.jobRegistry, a.mailerTransport, mailer.WithTransportFactory(a.transportFactory))
+	}
+	return nil
+}
+
+func (a *Application) initJobs() error {
+	if err := a.initJobHandles(); err != nil {
+		return err
+	}
+	return pluginJobs(a.Plugins(), a.jobQueue, a.jobRegistry, a.jobScheduler, a.wiredJobs)
+}
+
+func (a *Application) dbConnection() (*database.Connection, error) {
+	raw, err := datasource.Get("default")
+	if err != nil {
+		return nil, err
+	}
+	conn, ok := raw.(*database.Connection)
+	if !ok || conn == nil {
+		return nil, errors.New("default datasource is not a *database.Connection")
+	}
+	return conn, nil
+}
+
+func (a *Application) pingDB(ctx context.Context) error {
+	conn, err := a.dbConnection()
+	if err != nil {
+		return err
+	}
+	return conn.Connect(ctx)
+}
+
+func (a *Application) shouldSkipCSRF(req *cakehttp.ServerRequest) bool {
+	if req == nil || len(a.csrfExemptPaths) == 0 {
+		return false
+	}
+	return a.csrfExemptPaths[req.Path()]
+}
+
+func (a *Application) shouldSecureCSRFCookie() bool {
+	if a.debug {
+		return false
+	}
+	baseURL := strings.TrimSpace(a.fullBaseURL)
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(routing.FullBaseURL())
+	}
+	return strings.HasPrefix(strings.ToLower(baseURL), "https://")
+}
+
+// Console registers default GoCake commands, jobs commands, and embedded-worker
+// aware `server` command.
+func (a *Application) Console(commands *console.CommandCollection) *console.CommandCollection {
+	// console.CommandRunner calls Plugins().Bootstrap(ctx) immediately before
+	// Console(commands); mark those plugins so a subsequent HTTP request inside
+	// `cake server` does not run their Bootstrap hook a second time.
+	for p := range a.Plugins().With(core.HookBootstrap) {
+		a.wiredBootstrap[p.Name()] = true
+	}
+	a.wireStaticPluginHooks()
+	if err := a.initJobs(); err != nil {
+		a.logger.Error("failed to initialize jobs during console setup", "error", err)
+	}
+	command.AddDefaultCommands(commands, a, a.routes, a.migrations)
+	var conn *database.Connection
+	if a.jobQueue != nil {
+		conn, _ = a.dbConnection()
+	}
+	command.AddJobsCommands(commands, conn, a.jobRegistry, a.jobScheduler)
+	commands.Add("server", &serverCommand{
+		app: a,
+		srv: command.NewServerCommand(a),
+	})
+	return commands
+}
+
+// Middleware configures health checks, security headers, per-request CSP
+// nonces, error rendering, embedded static assets, body parsing, cross-origin
+// protection, CSRF protection, and routing.
+func (a *Application) Middleware(queue *cakehttp.MiddlewareQueue) *cakehttp.MiddlewareQueue {
+	var crossOriginMW cakehttp.Middleware
+	if a.crossOriginMW != nil {
+		crossOriginMW = a.crossOriginMW
+	} else {
+		mw, err := a.buildCrossOriginMiddleware()
+		if err != nil {
+			a.logger.Error("invalid cross-origin protection configuration", "error", err)
+			// Fail closed rather than enqueueing a nil middleware or silently disabling protection.
+			crossOriginMW = cakehttp.MiddlewareFunc(func(*cakehttp.ServerRequest, cakehttp.Handler) (*cakehttp.Response, error) {
+				return nil, fmt.Errorf("cross-origin protection misconfigured: %w", err)
+			})
+		} else if mw != nil {
+			crossOriginMW = mw
+		}
+	}
+
+	csp := cakehttp.NewCspMiddlewareFromPolicy(map[string]cakehttp.CSPDirective{
+		"default-src":     {Self: true},
+		"script-src":      {Self: true},
+		"style-src":       {Self: true},
+		"img-src":         {Self: true, Allow: []string{"data:"}},
+		"font-src":        {Self: true},
+		"connect-src":     {Self: true},
+		"object-src":      {None: true},
+		"base-uri":        {Self: true},
+		"form-action":     {Self: true},
+		"frame-ancestors": {Self: true},
+	}, cakehttp.CspConfig{
+		ScriptNonce: true,
+	})
+
+	csrf := cakehttp.NewCsrfProtectionMiddleware(cakehttp.DevCsrfConfig(cakehttp.CsrfConfig{
+		Secure:    a.shouldSecureCSRFCookie(),
+		HTTPOnly:  true,
+		SkipCheck: a.shouldSkipCSRF,
+	}))
+
+	middlewares := []cakehttp.Middleware{
+		cakehttp.NewHealthMiddleware(cakehttp.HealthConfig{
+			Checks: map[string]cakehttp.HealthCheck{
+				"database": a.pingDB,
+			},
+			ExposeDetails: false,
+			Logger:        a.logger,
+		}),
+		cakehttp.NewSecurityHeadersMiddleware().
+			NoSniff().
+			SetXFrameOptions(cakehttp.FrameSameOrigin, "").
+			SetReferrerPolicy(cakehttp.ReferrerStrictOriginWhenCrossOrigin),
+		csp,
+		cakeerror.NewMiddleware(cakeerror.Config{
+			Templates: a.templates,
+			Debug:     a.debug,
+			Logger:    a.logger,
+		}),
+		routing.NewAssetMiddleware(webroot.FS, routing.AssetOptions{}),
+		cakehttp.NewBodyParserMiddleware(cakehttp.BodyParserConfig{}),
+	}
+	if crossOriginMW != nil {
+		middlewares = append(middlewares, crossOriginMW)
+	}
+	middlewares = append(middlewares,
+		csrf,
+		routing.NewRoutingMiddleware(a.routes),
+	)
+	return queue.Add(middlewares...)
+}
+
+// Close releases background resources owned by the application (the realtime
+// hub and database connections). Close is safe to call multiple times.
+func (a *Application) Close() error {
+	var errs []error
+	if a.hub != nil {
+		if err := a.hub.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	hasConn := a.jobConn != nil
+	if a.jobConn != nil {
+		if err := a.jobConn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		a.jobConn = nil
+	}
+	if a.configuredDB || hasConn {
+		datasource.Drop("default")
+		a.configuredDB = false
+	}
+	return errors.Join(errs...)
+}
+
+func (a *Application) shouldRunEmbeddedWorker(ctx context.Context) bool {
+	if raw := strings.TrimSpace(os.Getenv(defaultDevEmbeddedWorkerFlag)); raw != "" {
+		return parseEnvBool(raw)
+	}
+	if os.Getenv("GOCAKE_DEV_PORT") == "" {
+		return false
+	}
+	conn, err := a.dbConnection()
+	if err != nil {
+		return false
+	}
+	adapter, err := migrations.NewAdapter(conn, migrations.DefaultSchemaTable)
+	if err != nil {
+		return false
+	}
+	hasTable, err := adapter.HasTable(ctx, jobs.DefaultTable)
+	return err == nil && hasTable
+}
+
+func parseEnvBool(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if b, err := strconv.ParseBool(trimmed); err == nil {
+		return b
+	}
+	switch strings.ToLower(trimmed) {
+	case "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+type serverCommand struct {
+	console.BaseCommand
+	app *Application
+	srv *command.ServerCommand
+}
+
+func (c *serverCommand) Description() string { return c.srv.Description() }
+
+func (c *serverCommand) BuildOptionParser(p *console.OptionParser) *console.OptionParser {
+	return c.srv.BuildOptionParser(p)
+}
+
+func (c *serverCommand) Execute(ctx context.Context, args *console.Arguments, io *console.ConsoleIo) (int, error) {
+	host, err := args.Option("host")
+	if err != nil {
+		return console.CodeError, err
+	}
+	portArg, err := args.Option("port")
+	if err != nil {
+		return console.CodeError, err
+	}
+	port, err := strconv.Atoi(portArg)
+	if err != nil || port < 0 || port > 65535 {
+		io.Error(fmt.Sprintf("Invalid port `%s`: it must be a number from 0 to 65535.", portArg))
+		return console.CodeError, nil
+	}
+	if err := c.app.ensureSecuritySaltConfigured(); err != nil {
+		io.Error(err.Error())
+		return console.CodeError, err
+	}
+
+	cfg, err := c.app.ServerConfig()
+	if err != nil {
+		io.Error(err.Error())
+		return console.CodeError, err
+	}
+	if err := c.app.InitJobs(); err != nil {
+		io.Error(err.Error())
+		return console.CodeError, err
+	}
+	if err := c.app.InitRealtime(ctx); err != nil {
+		io.Error(err.Error())
+		return console.CodeError, err
+	}
+
+	var (
+		cancelWorker context.CancelFunc
+		errCh        chan error
+	)
+	if c.app.shouldRunEmbeddedWorker(ctx) {
+		conn, err := c.app.dbConnection()
+		if err != nil {
+			_ = c.app.Close()
+			return console.CodeError, err
+		}
+		var workerCtx context.Context
+		workerCtx, cancelWorker = context.WithCancel(ctx)
+		errCh = make(chan error, 1)
+		go func() {
+			errCh <- jobs.RunEmbedded(
+				workerCtx,
+				conn,
+				c.app.jobRegistry,
+				c.app.jobScheduler,
+				jobs.WithLogger(c.app.logger),
+			)
+		}()
+	}
+
+	srv := cakehttp.NewServer(c.app, cfg, c.app.logger)
+	execErr := srv.ListenAndServe(ctx, net.JoinHostPort(host, strconv.Itoa(port)), func(addr net.Addr) {
+		io.Out(fmt.Sprintf("gocake server is running at http://%s/", addr))
+		io.Out("You can exit with <info>`CTRL-C`</info>")
+	})
+
+	var workerErr error
+	if cancelWorker != nil {
+		cancelWorker()
+		workerErr = <-errCh
+	}
+
+	closeErr := c.app.Close()
+
+	if execErr != nil {
+		io.Error(execErr.Error())
+		return console.CodeError, execErr
+	}
+	if workerErr != nil && !errors.Is(workerErr, context.Canceled) {
+		return console.CodeError, workerErr
+	}
+	if closeErr != nil {
+		return console.CodeError, closeErr
+	}
+	return console.CodeSuccess, nil
+}

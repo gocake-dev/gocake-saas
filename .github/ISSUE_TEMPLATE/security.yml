@@ -1,0 +1,33 @@
+name: Security Finding / Hardening
+description: Track a security hardening task or adversarial audit finding.
+labels: ["type:security", "status:triage", "review:human"]
+body:
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - "High"
+        - "Medium"
+        - "Low"
+    validations:
+      required: true
+
+  - type: textarea
+    id: threat
+    attributes:
+      label: Threat / Attack Vector
+      description: Describe the vulnerability or hardening gap and affected packages/files.
+    validations:
+      required: true
+
+  - type: textarea
+    id: remediation
+    attributes:
+      label: Expected Remediation & Regression Test
+      description: Describe the fix and the exact hostile-input or security test that proves it.
+      placeholder: |
+        - [ ] Hostile-input regression test passes under `go test -race ./...`
+        - [ ] `govulncheck ./...` and `golangci-lint run ./...` pass
+    validations:
+      required: true

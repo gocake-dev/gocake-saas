@@ -1,0 +1,82 @@
+name: Implementation Story
+description: Propose a scoped, verifiable feature or plugin story following the Executable Issue Contract.
+labels: ["type:story", "status:triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Every story must define plugin boundaries, blast radius, and executable verification commands before receiving the `status:ready` label.
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal & User-Facing API / UX
+      description: Describe the behavior, HTTP routes, templates, or plugin ports to deliver.
+      placeholder: What should a user or developer be able to do once this lands?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary Area (Parallel Worktree Lock)
+      description: Choose the primary package or plugin owned by this story.
+      options:
+        - "area:foundation"
+        - "area:auth"
+        - "area:tenancy"
+        - "area:billing"
+        - "area:activity"
+        - "area:admin"
+        - "area:ci"
+        - "area:docs"
+    validations:
+      required: true
+
+  - type: textarea
+    id: blast_radius
+    attributes:
+      label: Package Ownership (Blast Radius)
+      description: List the exact packages/files this story owns and should touch.
+      placeholder: |
+        - `plugins/<name>/`
+        - `internal/app/`
+    validations:
+      required: true
+
+  - type: input
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: List upstream issue numbers that must close before starting (or "None").
+      placeholder: "Blocked by: #1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Design, 3-DB, Plugin Boundary & Security Invariants
+      description: Call out SQLite/PostgreSQL/MySQL portability, zero cross-plugin imports/FKs, CSP nonces, CSRF, or tenant scoping rules.
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Executable Acceptance Criteria (Done Gate)
+      description: Exact commands and test assertions that prove this story is complete.
+      placeholder: |
+        - [ ] `./scripts/check-boundaries.sh` passes
+        - [ ] `go test -race -count=1 ./...` passes across SQLite, PostgreSQL, and MySQL
+        - [ ] `golangci-lint run ./...` passes
+    validations:
+      required: true
+
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of Scope
+      description: Explicitly list what belongs in follow-up stories.
+    validations:
+      required: true

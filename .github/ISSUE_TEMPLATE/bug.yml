@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a reproducible bug in gocake-saas.
+labels: ["bug", "status:triage"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What went wrong and in which package or plugin?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: dialect
+    attributes:
+      label: Database Dialect (if applicable)
+      options:
+        - "N/A"
+        - "All (SQLite, PostgreSQL, MySQL)"
+        - "SQLite"
+        - "PostgreSQL"
+        - "MySQL / MariaDB"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Provide a failing test snippet or exact command output.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Verification Criteria
+      description: Which test(s) should pass once fixed?
+      placeholder: |
+        - [ ] Regression test reproducing the bug passes under `go test -race ./...`
+    validations:
+      required: true
