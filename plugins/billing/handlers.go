@@ -70,10 +70,11 @@ func (c *BillingController) Checkout(ctx context.Context) error {
 		return c.handleFreePlanSelection(ctx, wsID, slug, userID, existing)
 	}
 
-	// Active/trialing non-dev workspaces must manage plan changes in the
-	// Billing Portal instead of creating duplicate Checkout subscriptions.
+	// Any non-canceled Stripe subscription (active, trialing, or past_due) must
+	// be managed in the Billing Portal instead of creating a duplicate Checkout
+	// subscription that could double-bill the workspace if payment recovers.
 	if !c.plugin.IsDevProvider() &&
-		existing.IsActivePlan() &&
+		existing.Status != StatusCanceled &&
 		strings.TrimSpace(existing.ProviderSubscriptionID) != "" &&
 		strings.TrimSpace(existing.ProviderCustomerID) != "" {
 		return c.redirectToPortal(ctx, wsID, slug, existing.ProviderCustomerID)

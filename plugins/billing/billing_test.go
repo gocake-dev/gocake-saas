@@ -1125,6 +1125,26 @@ func TestBillingReconciliationAndPortalRegressionMultiDB(t *testing.T) {
 			t.Fatalf("%s: trialing expected checkoutCalls=0 portalCalls=3, got (%d, %d)", dialect, chkCalls, portalCalls)
 		}
 
+		// Also verify past_due Stripe workspace routes to Billing Portal (prevents duplicate billing).
+		if _, err := env.plug.Store().UpsertSubscription(ctx, &billing.Subscription{
+			WorkspaceID:            "ws-alpha",
+			Provider:               billing.ProviderStripe,
+			ProviderCustomerID:     "cus_A",
+			ProviderSubscriptionID: "sub_pro",
+			PlanCode:               billing.PlanPro,
+			Status:                 billing.StatusPastDue,
+		}); err != nil {
+			t.Fatalf("%s: seed past_due sub_pro: %v", dialect, err)
+		}
+		pastDuePortal := postCheckout(billing.PlanTeam, false)
+		if pastDuePortal.StatusCode != http.StatusFound || pastDuePortal.Header.Get("Location") != "https://billing.stripe.com/p/session/bps_test_123" {
+			t.Fatalf("%s: past_due Stripe checkout = (%d, Location=%q), want 302 to billing portal", dialect, pastDuePortal.StatusCode, pastDuePortal.Header.Get("Location"))
+		}
+		chkCalls, portalCalls, _ = mock.counts()
+		if chkCalls != 0 || portalCalls != 4 {
+			t.Fatalf("%s: past_due expected checkoutCalls=0 portalCalls=4, got (%d, %d)", dialect, chkCalls, portalCalls)
+		}
+
 		// Scenario 1: Active Team workspace (sub_new, cus_A) receives
 		// customer.subscription.deleted for sub_old -> stays active Team (100 seats), event marked processed.
 		if _, err := env.plug.Store().UpsertSubscription(ctx, &billing.Subscription{
