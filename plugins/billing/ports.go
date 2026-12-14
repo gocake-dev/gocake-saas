@@ -32,6 +32,10 @@ const (
 	// applies verified billing webhook events asynchronously.
 	WebhookProcessJobKind = "billing.process_webhook"
 
+	// WebhookMaxAttempts configures the background job retry budget for
+	// transient billing provider API failures before marking the job dead.
+	WebhookMaxAttempts = 10
+
 	// PlanFree is the default free workspace plan code.
 	PlanFree = "free"
 	// PlanPro is the standard paid workspace plan code.
@@ -87,6 +91,9 @@ var (
 	ErrInvalidCheckoutURL = errors.New("billing: invalid provider redirect URL")
 	// ErrProviderUnavailable is returned when the configured billing provider is nil or misconfigured.
 	ErrProviderUnavailable = errors.New("billing: billing provider is not configured")
+	// ErrMissingBaseURL is returned when Stripe checkout or portal redirects are
+	// requested without a configured application BaseURL.
+	ErrMissingBaseURL = errors.New("billing: BaseURL must be configured")
 	// ErrStripeAPI is returned when the Stripe HTTP API rejects a request.
 	ErrStripeAPI = errors.New("billing: stripe API error")
 )

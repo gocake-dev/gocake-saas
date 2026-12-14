@@ -151,6 +151,7 @@ func TestDeployCheckStrictMultiDB(t *testing.T) {
 			"database_ping",
 			"migrations",
 			"mailer_transport",
+			"mailer_url",
 			"billing_provider",
 			"github_oauth",
 			"mail_from",
@@ -240,6 +241,28 @@ func TestDeployCheckStrictRejectsMisconfigurations(t *testing.T) {
 			wantItem: "mailer_transport",
 		},
 		{
+			name: "mailer_transport_env_without_mailer_url",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("MAILER_URL", "")
+				t.Setenv("MAILER_TRANSPORT", "smtp")
+			},
+			wantItem: "mailer_transport",
+		},
+		{
+			name: "unsupported_mailer_url_scheme",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("MAILER_URL", "bogus://x")
+			},
+			wantItem: "mailer_url",
+		},
+		{
+			name: "malformed_mailer_url",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("MAILER_URL", "://invalid-mailer")
+			},
+			wantItem: "mailer_url",
+		},
+		{
 			name: "missing_stripe_credentials",
 			mutateEnv: func(t *testing.T) {
 				t.Setenv("STRIPE_SECRET_KEY", "")
@@ -254,6 +277,41 @@ func TestDeployCheckStrictRejectsMisconfigurations(t *testing.T) {
 				t.Setenv("STRIPE_WEBHOOK_SECRET", "")
 			},
 			wantItem: "billing_provider",
+		},
+		{
+			name: "missing_stripe_price_pro",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("STRIPE_PRICE_PRO", "")
+			},
+			wantItem: "billing_provider",
+		},
+		{
+			name: "missing_stripe_price_team",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("STRIPE_PRICE_TEAM", "")
+			},
+			wantItem: "billing_provider",
+		},
+		{
+			name: "raw_slug_stripe_price_pro",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("STRIPE_PRICE_PRO", "pro")
+			},
+			wantItem: "billing_provider",
+		},
+		{
+			name: "http_stripe_api_base_url",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("STRIPE_API_BASE_URL", "http://attacker.example")
+			},
+			wantItem: "billing_provider",
+		},
+		{
+			name: "unset_mail_from",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("MAIL_FROM", "")
+			},
+			wantItem: "mail_from",
 		},
 		{
 			name: "partial_github_oauth_id_only",
@@ -318,6 +376,36 @@ func TestDeployCheckStrictRejectsMisconfigurations(t *testing.T) {
 		t.Fatalf("expected ok=true and mailer_transport=warn in non-strict mode, got %+v", warnPayload)
 	}
 
+	// Unset MAIL_FROM emits warn (allowed in non-strict, rejected in --strict).
+	setValidProdEnv(t, dsn)
+	t.Setenv("MAIL_FROM", "")
+	code, out, _, err = runDeployCheckCLI(t, "--json")
+	if err != nil || code != console.CodeSuccess {
+		t.Fatalf("non-strict unset MAIL_FROM should warn and pass, got code=%d err=%v out=%s", code, err, out)
+	}
+	var mailWarnPayload deployCheckPayload
+	if err := json.Unmarshal([]byte(out), &mailWarnPayload); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if !mailWarnPayload.OK || findCheckItem(t, mailWarnPayload.Items, "mail_from").Status != deploy.StatusWarn {
+		t.Fatalf("expected ok=true and mail_from=warn in non-strict mode, got %+v", mailWarnPayload)
+	}
+
+	// Unsupported MAILER_URL (e.g. bogus://x) must explicitly FAIL even in non-strict mode.
+	setValidProdEnv(t, dsn)
+	t.Setenv("MAILER_URL", "bogus://x")
+	code, out, _, err = runDeployCheckCLI(t, "--json")
+	if err != nil || code != console.CodeError {
+		t.Fatalf("unsupported MAILER_URL should fail even without --strict, got code=%d err=%v out=%s", code, err, out)
+	}
+	var bogusMailerPayload deployCheckPayload
+	if err := json.Unmarshal([]byte(out), &bogusMailerPayload); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if bogusMailerPayload.OK || findCheckItem(t, bogusMailerPayload.Items, "mailer_url").Status != deploy.StatusFail {
+		t.Fatalf("expected ok=false and mailer_url=fail for bogus://x, got %+v", bogusMailerPayload)
+	}
+
 	// Table output succeeds for valid prod env.
 	setValidProdEnv(t, dsn)
 	code, out, _, err = runDeployCheckCLI(t, "--strict")
@@ -350,6 +438,8 @@ func TestAppProductionBootGuardsAndMailFrom(t *testing.T) {
 	t.Setenv("APP_FULL_BASE_URL", "https://saas.example.com")
 	t.Cleanup(func() { _ = routing.SetFullBaseURL("") })
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_valid_123")
+	t.Setenv("STRIPE_PRICE_PRO", "price_prod_pro_123")
+	t.Setenv("STRIPE_PRICE_TEAM", "price_prod_team_123")
 	t.Setenv("MAIL_FROM", "support@saas.example.com")
 
 	migApp, err := app.New(
@@ -488,9 +578,9 @@ func TestDeploymentArtifactsInSyncWithCLI(t *testing.T) {
 			t.Errorf(".env.example missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{"sk_live_", "whsec_", "ghp_"} {
+	for _, forbidden := range []string{"sk_live_", "whsec_", "ghp_", "\nTRUST_PROXY=true", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
 		if strings.Contains(envExample, forbidden) {
-			t.Errorf(".env.example contains secret-like literal %q", forbidden)
+			t.Errorf(".env.example contains unsafe/secret-like literal %q", forbidden)
 		}
 	}
 
@@ -512,6 +602,9 @@ func TestDeploymentArtifactsInSyncWithCLI(t *testing.T) {
 		if !strings.Contains(flyTOML, want) {
 			t.Errorf("fly.toml missing %q:\n%s", want, flyTOML)
 		}
+	}
+	if strings.Contains("\n"+flyTOML, "\n  TRUST_PROXY = \"true\"") || strings.Contains("\n"+flyTOML, "\nTRUST_PROXY = \"true\"") {
+		t.Errorf("fly.toml must not enable blanket TRUST_PROXY without TRUSTED_PROXIES:\n%s", flyTOML)
 	}
 
 	// Verify commands referenced in Dockerfile & fly.toml exist on Application.Console.

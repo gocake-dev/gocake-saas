@@ -393,7 +393,7 @@ func (p *Plugin) conn() (*database.Connection, error) {
 	return conn, nil
 }
 
-func (p *Plugin) resolveBaseURL(req *cakehttp.ServerRequest) string {
+func (p *Plugin) resolveBaseURL() string {
 	if b := strings.TrimSpace(p.cfg.BaseURL); b != "" {
 		return strings.TrimRight(b, "/")
 	}
@@ -403,32 +403,25 @@ func (p *Plugin) resolveBaseURL(req *cakehttp.ServerRequest) string {
 	if b, ok := core.AppConfig().Read("App.fullBaseUrl").(string); ok && strings.TrimSpace(b) != "" {
 		return strings.TrimRight(strings.TrimSpace(b), "/")
 	}
-	if req != nil && req.HTTPRequest() != nil && req.HTTPRequest().Host != "" {
-		scheme := "http"
-		if req.HTTPRequest().TLS != nil {
-			scheme = "https"
-		}
-		return scheme + "://" + req.HTTPRequest().Host
-	}
 	return ""
 }
 
-func (p *Plugin) inviteAcceptURL(req *cakehttp.ServerRequest, rawToken string) string {
-	rel := "/invites/accept?token=" + url.QueryEscape(rawToken)
-	if base := p.resolveBaseURL(req); base != "" {
-		return base + rel
+func (p *Plugin) inviteAcceptURL(rawToken string) (string, error) {
+	base := p.resolveBaseURL()
+	if base == "" {
+		return "", ErrMissingBaseURL
 	}
-	return rel
+	return base + "/invites/accept?token=" + url.QueryEscape(rawToken), nil
 }
 
 func (p *Plugin) createInviteAndDispatch(
 	ctx context.Context,
-	req *cakehttp.ServerRequest,
+	_ *cakehttp.ServerRequest,
 	ws *Workspace,
 	inviterID, email, role string,
 ) (string, *WorkspaceInvite, error) {
 	return p.store.CreateInviteWithTxHook(ctx, ws.ID, inviterID, email, role, p.cfg.InviteTTL, func(txCtx context.Context, rawToken string, inv *WorkspaceInvite) error {
-		msg, err := p.buildInviteMessage(req, ws, inv, rawToken)
+		msg, err := p.buildInviteMessage(ws, inv, rawToken)
 		if err != nil {
 			return err
 		}
@@ -452,7 +445,7 @@ func (p *Plugin) createInviteAndDispatch(
 	})
 }
 
-func (p *Plugin) buildInviteMessage(req *cakehttp.ServerRequest, ws *Workspace, inv *WorkspaceInvite, rawToken string) (*mailer.Message, error) {
+func (p *Plugin) buildInviteMessage(ws *Workspace, inv *WorkspaceInvite, rawToken string) (*mailer.Message, error) {
 	msg, err := mailer.NewMessage()
 	if err != nil {
 		return nil, err
@@ -469,7 +462,10 @@ func (p *Plugin) buildInviteMessage(req *cakehttp.ServerRequest, ws *Workspace, 
 	if _, err := msg.SetTo(inv.Email); err != nil {
 		return nil, err
 	}
-	acceptURL := p.inviteAcceptURL(req, rawToken)
+	acceptURL, err := p.inviteAcceptURL(rawToken)
+	if err != nil {
+		return nil, err
+	}
 	msg.SetSubject("You're invited to join " + ws.Name)
 	if _, err := msg.SetEmailFormat(mailer.MessageBoth); err != nil {
 		return nil, err

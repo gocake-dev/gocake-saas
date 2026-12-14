@@ -215,7 +215,7 @@ func newTestApp(t *testing.T, opts ...app.Option) *app.Application {
 func TestApplicationEndToEndMultiDB(t *testing.T) {
 	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
 		testutil.SetDefaultDSN(t, dsn)
-		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("SECURITY_SALT", testValidProdSalt)
 		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
 
 		// Run from an empty directory to prove embed.FS serves templates & webroot with no disk files.
@@ -470,7 +470,7 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 func TestReadyzHidesDBErrorDetails(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "broken.sqlite")
 	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
-	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+	t.Setenv("SECURITY_SALT", testValidProdSalt)
 
 	a := newTestApp(t)
 	if err := a.Bootstrap(context.Background()); err != nil {
@@ -507,7 +507,7 @@ func TestReadyzHidesDBErrorDetails(t *testing.T) {
 func TestBaseURLEnvAndServerConfig(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "config.sqlite")
 	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
-	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+	t.Setenv("SECURITY_SALT", testValidProdSalt)
 	t.Cleanup(func() {
 		_ = routing.SetFullBaseURL("")
 	})
@@ -551,7 +551,7 @@ func TestBaseURLEnvAndServerConfig(t *testing.T) {
 func TestDBPollBrokerAndPluginHelpers(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "dbpoll.sqlite")
 	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
-	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+	t.Setenv("SECURITY_SALT", testValidProdSalt)
 
 	a := newTestApp(t, app.WithDBPollBroker(realtime.WithDBPollEnsureSchema(true)))
 	if err := a.Bootstrap(context.Background()); err != nil {
@@ -619,7 +619,7 @@ func TestMigrationsMigrateWithDBPollOnFreshSQLite(t *testing.T) {
 	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
 	t.Setenv("REALTIME_BROKER", "dbpoll")
 
-	a := newTestApp(t, app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"))
+	a := newTestApp(t, app.WithSecuritySalt(testValidProdSalt))
 
 	out := consoletest.NewStubOutput()
 	errOut := consoletest.NewStubOutput()
@@ -689,7 +689,7 @@ func TestDefaultLoggerDoesNotDiscardErrors(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(orig) })
 
 	a, err := app.New(
-		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithSecuritySalt(testValidProdSalt),
 		app.WithAllowDevBillingInProd(),
 	)
 	if err != nil {
@@ -727,9 +727,25 @@ func TestSecuritySaltProductionGuard(t *testing.T) {
 		t.Fatal("expected New() with unset DEBUG and empty SECURITY_SALT to return an error")
 	}
 
+	// Weak/short/placeholder salts must ALSO fail closed when DEBUG=false.
+	for _, weakSalt := range []string{
+		"short-salt",
+		"test-salt-at-least-32-characters-long-for-hmac-99",
+		"replace-with-at-least-32-random-bytes",
+	} {
+		t.Setenv("SECURITY_SALT", weakSalt)
+		if _, err := app.New(app.WithAllowDevBillingInProd()); err == nil {
+			t.Fatalf("expected weak salt %q rejected in DEBUG=false", weakSalt)
+		}
+		if _, err := app.New(app.WithSecuritySalt(weakSalt), app.WithAllowDevBillingInProd()); err == nil {
+			t.Fatalf("expected weak explicit WithSecuritySalt(%q) rejected in DEBUG=false", weakSalt)
+		}
+	}
+	t.Setenv("SECURITY_SALT", "")
+
 	// Explicit WithSecuritySalt succeeds in DEBUG=false without writing tmp/security-salt.
 	a, err := app.New(
-		app.WithSecuritySalt("explicit-test-salt-at-least-32-chars-long-00"),
+		app.WithSecuritySalt(testValidProdSalt),
 		app.WithAllowDevBillingInProd(),
 	)
 	if err != nil {
@@ -773,7 +789,7 @@ func TestAddPluginErrorsHookOrderingAndMiddlewareSafety(t *testing.T) {
 	p1 := newTestEchoPlugin(nil)
 	p2 := newTestEchoPlugin(nil)
 	if _, err := app.New(
-		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithSecuritySalt(testValidProdSalt),
 		app.WithAllowDevBillingInProd(),
 		app.WithPlugins(p1, p2),
 	); err == nil || !errors.Is(err, core.ErrPluginExists) {
@@ -782,7 +798,7 @@ func TestAddPluginErrorsHookOrderingAndMiddlewareSafety(t *testing.T) {
 
 	// Invalid trusted origin must fail in New instead of producing a nil middleware.
 	if _, err := app.New(
-		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithSecuritySalt(testValidProdSalt),
 		app.WithAllowDevBillingInProd(),
 		app.WithTrustedOrigins("not-a-valid-origin"),
 	); err == nil {
@@ -794,7 +810,7 @@ func TestAddPluginErrorsHookOrderingAndMiddlewareSafety(t *testing.T) {
 	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
 	orderedPlug := newTestEchoPlugin(nil)
 	a := newTestApp(t,
-		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithSecuritySalt(testValidProdSalt),
 		app.WithPlugins(orderedPlug),
 	)
 	if err := a.Bootstrap(context.Background()); err != nil {
@@ -819,7 +835,7 @@ func TestAddPluginErrorsHookOrderingAndMiddlewareSafety(t *testing.T) {
 	// even if PluginBootstrap is later invoked by `cake server` handling an HTTP request.
 	cliPlug := newTestEchoPlugin(nil)
 	cliApp := newTestApp(t,
-		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithSecuritySalt(testValidProdSalt),
 		app.WithPlugins(cliPlug),
 	)
 	cliOut := consoletest.NewStubOutput()
@@ -904,7 +920,8 @@ func (s *spySessionHandler) writeCount() int {
 func TestServerCommandUsesServerConfigAndGracefulShutdown(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "server-cmd.sqlite")
 	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
-	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+	t.Setenv("DEBUG", "true")
+	t.Setenv("SECURITY_SALT", testValidProdSalt)
 	t.Setenv("TRUSTED_PROXIES", "127.0.0.1/32")
 	t.Setenv("EMBEDDED_WORKER", "true")
 
@@ -1019,7 +1036,7 @@ func TestServerCommandUsesServerConfigAndGracefulShutdown(t *testing.T) {
 func TestSecureCSRFCookieOnHTTPSBaseURLAndIdempotentClose(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "https-csrf.sqlite")
 	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
-	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+	t.Setenv("SECURITY_SALT", testValidProdSalt)
 	t.Setenv("APP_FULL_BASE_URL", "https://app.example.com")
 	t.Setenv("DEBUG", "false")
 	t.Cleanup(func() {
@@ -1066,7 +1083,7 @@ func TestSecureCSRFCookieOnHTTPSBaseURLAndIdempotentClose(t *testing.T) {
 func TestApplicationAuthE2EMultiDB(t *testing.T) {
 	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
 		testutil.SetDefaultDSN(t, dsn)
-		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("SECURITY_SALT", testValidProdSalt)
 		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
 		t.Cleanup(func() {
 			_ = routing.SetFullBaseURL("")
@@ -1383,7 +1400,7 @@ func extractTokenSecret(t *testing.T, body string) string {
 func TestApplicationTenancyE2EMultiDB(t *testing.T) {
 	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
 		testutil.SetDefaultDSN(t, dsn)
-		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("SECURITY_SALT", testValidProdSalt)
 		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
 		t.Cleanup(func() {
 			_ = routing.SetFullBaseURL("")
@@ -1600,7 +1617,7 @@ func TestApplicationTenancyE2EMultiDB(t *testing.T) {
 }
 
 func TestBillingProductionGuard(t *testing.T) {
-	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+	t.Setenv("SECURITY_SALT", testValidProdSalt)
 	t.Setenv("GOCAKE_DEV_PORT", "")
 	t.Setenv("STRIPE_SECRET_KEY", "")
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "")
@@ -1611,9 +1628,18 @@ func TestBillingProductionGuard(t *testing.T) {
 		t.Fatalf("expected ErrDevBillingInProduction when DEBUG=false without Stripe creds, got %v", err)
 	}
 
-	// DEBUG=false with Stripe credentials succeeds and uses StripeProvider.
+	// DEBUG=false with Stripe credentials but missing price IDs must fail closed.
 	t.Setenv("STRIPE_SECRET_KEY", "sk_live_or_test_123")
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_live_or_test_123")
+	t.Setenv("STRIPE_PRICE_PRO", "")
+	t.Setenv("STRIPE_PRICE_TEAM", "")
+	if _, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler))); err == nil {
+		t.Fatal("expected error when STRIPE_PRICE_PRO / STRIPE_PRICE_TEAM are missing in DEBUG=false")
+	}
+
+	// DEBUG=false with full Stripe credentials + price IDs succeeds and uses StripeProvider.
+	t.Setenv("STRIPE_PRICE_PRO", "price_guard_pro_123")
+	t.Setenv("STRIPE_PRICE_TEAM", "price_guard_team_123")
 	stripeApp, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler)))
 	if err != nil {
 		t.Fatalf("app.New with Stripe creds in DEBUG=false: %v", err)
@@ -1646,7 +1672,7 @@ func TestBillingProductionGuard(t *testing.T) {
 func TestApplicationBillingAndSeatLimitE2EMultiDB(t *testing.T) {
 	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
 		testutil.SetDefaultDSN(t, dsn)
-		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("SECURITY_SALT", testValidProdSalt)
 		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
 		t.Setenv("DEBUG", "false")
 		t.Cleanup(func() {
@@ -1660,7 +1686,7 @@ func TestApplicationBillingAndSeatLimitE2EMultiDB(t *testing.T) {
 			stripeWSID   string
 			stripeCustID = "cus_e2e_alpha"
 		)
-		stripeMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stripeMock := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions":
@@ -1730,6 +1756,7 @@ func TestApplicationBillingAndSeatLimitE2EMultiDB(t *testing.T) {
 			app.WithAppName("Billing SaaS"),
 			app.WithMailerTransport(memMailer),
 			app.WithBillingConfig(billing.Config{
+				StripeHTTPClient: stripeMock.Client(),
 				Audit: func(_ context.Context, wsID, actorID, verb, object string, _ map[string]any) error {
 					auditMu.Lock()
 					audits = append(audits, verb+":"+wsID+":"+object)
@@ -2099,7 +2126,7 @@ func mustPost(t *testing.T, client *http.Client, targetURL string, headers map[s
 func TestApplicationActivityE2EMultiDB(t *testing.T) {
 	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
 		testutil.SetDefaultDSN(t, dsn)
-		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("SECURITY_SALT", testValidProdSalt)
 		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
 		t.Cleanup(func() {
 			_ = routing.SetFullBaseURL("")
@@ -2527,7 +2554,7 @@ func readAppSSEFrame(r *bufio.Reader) (string, error) {
 func TestApplicationAdminE2EMultiDB(t *testing.T) {
 	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
 		testutil.SetDefaultDSN(t, dsn)
-		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("SECURITY_SALT", testValidProdSalt)
 		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
 		t.Cleanup(func() {
 			_ = routing.SetFullBaseURL("")
@@ -3018,6 +3045,52 @@ func TestApplicationAdminE2EMultiDB(t *testing.T) {
 			t.Fatalf("%s: Bob's pre-existing token affected by impersonating revoke attempt: %d", dialect, checkBobTokResp.StatusCode)
 		}
 
+		// (M3): While impersonating Bob (who owns bobWS): read-only GET across /w/{slug} works,
+		// while unsafe POST on /w/{slug}/invites, /w/{slug}/billing/checkout, and /w/{slug}/settings
+		// MUST fail closed with 403 Forbidden and make zero mutations.
+		for _, roPath := range []string{
+			"/w/" + bobWS.Slug,
+			"/w/" + bobWS.Slug + "/members",
+			"/w/" + bobWS.Slug + "/billing",
+			"/w/" + bobWS.Slug + "/activity",
+		} {
+			roResp, _ := mustGet(t, aliceClient, srv.URL+roPath)
+			if roResp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: impersonating read-only GET %s = %d, want 200", dialect, roPath, roResp.StatusCode)
+			}
+		}
+		_, impMembersHTML := mustGet(t, aliceClient, srv.URL+"/w/"+bobWS.Slug+"/members")
+		impMemCSRF := extractInputCSRF(t, impMembersHTML)
+		impInvResp, _ := mustPostForm(t, aliceClient, srv.URL+"/w/"+bobWS.Slug+"/invites", map[string]string{
+			"_csrfToken": impMemCSRF,
+			"email":      "imp-evil@example.com",
+			"role":       tenancy.RoleOwner,
+		})
+		if impInvResp.StatusCode != http.StatusForbidden || impInvResp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: impersonating POST /w/%s/invites = (%d, cc=%q), want 403 no-store",
+				dialect, bobWS.Slug, impInvResp.StatusCode, impInvResp.Header.Get("Cache-Control"))
+		}
+		if invs, invErr := a.Tenancy().Store().ListPendingInvites(ctx, bobWS.ID); invErr != nil || len(invs) != 0 {
+			t.Fatalf("%s: impersonating POST /invites created invite(s): %+v err=%v", dialect, invs, invErr)
+		}
+		if _, err := jobs.RunAllPending(ctx, conn, a.JobRegistry()); err != nil {
+			t.Fatal(err)
+		}
+		memMailer.AssertCount(t, 0)
+
+		_, impBillHTML := mustGet(t, aliceClient, srv.URL+"/w/"+bobWS.Slug+"/billing")
+		impBillResp, _ := mustPostForm(t, aliceClient, srv.URL+"/w/"+bobWS.Slug+"/billing/checkout", map[string]string{
+			"_csrfToken": extractInputCSRF(t, impBillHTML),
+			"plan":       billing.PlanTeam,
+		})
+		if impBillResp.StatusCode != http.StatusForbidden || impBillResp.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: impersonating POST /w/%s/billing/checkout = (%d, cc=%q), want 403 no-store",
+				dialect, bobWS.Slug, impBillResp.StatusCode, impBillResp.Header.Get("Cache-Control"))
+		}
+		if sub, subErr := a.Billing().Store().FindSubscription(ctx, bobWS.ID); subErr != nil || sub != nil {
+			t.Fatalf("%s: impersonating billing mutation created subscription: %+v err=%v", dialect, sub, subErr)
+		}
+
 		// Stop impersonating -> rotates cookie again -> returns to /admin -> /admin/users is 200 OK again!
 		stopResp, _ := mustPostForm(t, aliceClient, srv.URL+"/admin/stop-impersonating", map[string]string{
 			"_csrfToken": extractInputCSRF(t, bobDashHTML),
@@ -3168,6 +3241,460 @@ func TestApplicationAdminE2EMultiDB(t *testing.T) {
 			if !strings.Contains(joinedAudits, want) {
 				t.Fatalf("%s: missing audit %q in %v", dialect, want, gotAudits)
 			}
+		}
+
+		// (M3 Durable Audit + Non-Leakage): impersonation events must persist durably in
+		// activity_events under SystemWorkspaceID with impersonator_id metadata, and MUST NEVER
+		// appear in any tenant workspace activity feed or /w/_system/activity.
+		sysEvents, err := a.Activity().Store().ListRecent(ctx, activity.SystemWorkspaceID, 50)
+		if err != nil {
+			t.Fatalf("%s: ListRecent SystemWorkspaceID: %v", dialect, err)
+		}
+		var sawImpStart, sawImpStop bool
+		for _, ev := range sysEvents {
+			meta := activity.DecodeMeta(ev.MetaJSON)
+			switch ev.Verb {
+			case "admin.impersonate_started":
+				if ev.ActorID == alice.ID && meta["impersonator_id"] == alice.ID && meta["target_user_id"] == bob.ID {
+					sawImpStart = true
+				}
+			case "admin.impersonate_stopped":
+				if ev.ActorID == alice.ID && meta["impersonator_id"] == alice.ID && meta["target_user_id"] == bob.ID {
+					sawImpStop = true
+				}
+			}
+		}
+		if !sawImpStart || !sawImpStop {
+			t.Fatalf("%s: expected durable admin.impersonate_started/stopped with impersonator_id=%s in activity_events(%s), got %+v",
+				dialect, alice.ID, activity.SystemWorkspaceID, sysEvents)
+		}
+		for _, tenantWSID := range []string{ws.ID, bobWS.ID} {
+			wsEvents, listErr := a.Activity().Store().ListRecent(ctx, tenantWSID, 50)
+			if listErr != nil {
+				t.Fatalf("%s: ListRecent(%s): %v", dialect, tenantWSID, listErr)
+			}
+			for _, ev := range wsEvents {
+				if strings.HasPrefix(ev.Verb, "admin.") {
+					t.Fatalf("%s: admin audit event %q leaked into tenant workspace %s!", dialect, ev.Verb, tenantWSID)
+				}
+			}
+		}
+		_, bobActHTML := mustGet(t, bobClient, srv.URL+"/w/"+bobWS.Slug+"/activity")
+		if strings.Contains(bobActHTML, "admin.impersonate_") {
+			t.Fatalf("%s: Bob's /w/%s/activity HTML leaked admin impersonation event:\n%s", dialect, bobWS.Slug, bobActHTML)
+		}
+		if sysRouteResp, _ := mustGet(t, bobClient, srv.URL+"/w/"+activity.SystemWorkspaceID+"/activity"); sysRouteResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: GET /w/%s/activity = %d, want 404", dialect, activity.SystemWorkspaceID, sysRouteResp.StatusCode)
+		}
+	})
+}
+
+func TestServerCommandProductionBootFailClosed(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+	dbPath := filepath.Join(tmpDir, "prod-boot.sqlite")
+	validDSN := "sqlite:///" + dbPath
+
+	setFullValidProd := func(t *testing.T) {
+		t.Helper()
+		datasource.Drop("default")
+		t.Cleanup(func() {
+			datasource.Drop("default")
+			_ = routing.SetFullBaseURL("")
+		})
+		t.Setenv("DEBUG", "false")
+		t.Setenv("GOCAKE_DEV_PORT", "")
+		t.Setenv("SECURITY_SALT", testValidProdSalt)
+		t.Setenv("APP_FULL_BASE_URL", "https://prod.example.com")
+		t.Setenv("APP_BASE_URL", "")
+		t.Setenv("DATABASE_URL", validDSN)
+		t.Setenv("MAILER_URL", "smtp://user:pass@smtp.example.com:587?tls=true")
+		t.Setenv("STRIPE_SECRET_KEY", "sk_test_prod_boot_123")
+		t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_prod_boot_123")
+		t.Setenv("STRIPE_PRICE_PRO", "price_prod_pro")
+		t.Setenv("STRIPE_PRICE_TEAM", "price_prod_team")
+		t.Setenv("STRIPE_API_BASE_URL", "")
+	}
+
+	failCases := []struct {
+		name      string
+		mutateEnv func(t *testing.T)
+		wantErr   string
+	}{
+		{
+			name:      "missing_salt",
+			mutateEnv: func(t *testing.T) { t.Setenv("SECURITY_SALT", "") },
+			wantErr:   "SECURITY_SALT",
+		},
+		{
+			name:      "short_salt",
+			mutateEnv: func(t *testing.T) { t.Setenv("SECURITY_SALT", "too-short") },
+			wantErr:   "SECURITY_SALT",
+		},
+		{
+			name:      "placeholder_salt",
+			mutateEnv: func(t *testing.T) { t.Setenv("SECURITY_SALT", "replace-with-at-least-32-random-bytes") },
+			wantErr:   "SECURITY_SALT",
+		},
+		{
+			name:      "missing_database_url",
+			mutateEnv: func(t *testing.T) { t.Setenv("DATABASE_URL", "") },
+			wantErr:   "DATABASE_URL",
+		},
+		{
+			name:      "missing_base_url",
+			mutateEnv: func(t *testing.T) { t.Setenv("APP_FULL_BASE_URL", "") },
+			wantErr:   "APP_FULL_BASE_URL",
+		},
+		{
+			name:      "http_base_url",
+			mutateEnv: func(t *testing.T) { t.Setenv("APP_FULL_BASE_URL", "http://prod.example.com") },
+			wantErr:   "https://",
+		},
+		{
+			name:      "malformed_base_url",
+			mutateEnv: func(t *testing.T) { t.Setenv("APP_FULL_BASE_URL", "://not-a-url") },
+			wantErr:   "APP_FULL_BASE_URL",
+		},
+		{
+			name:      "missing_mailer_url",
+			mutateEnv: func(t *testing.T) { t.Setenv("MAILER_URL", "") },
+			wantErr:   "MAILER_URL",
+		},
+		{
+			name:      "debug_mailer_url",
+			mutateEnv: func(t *testing.T) { t.Setenv("MAILER_URL", "debug://") },
+			wantErr:   "MAILER_URL",
+		},
+		{
+			name:      "memory_mailer_url",
+			mutateEnv: func(t *testing.T) { t.Setenv("MAILER_URL", "memory://") },
+			wantErr:   "MAILER_URL",
+		},
+		{
+			name:      "bogus_mailer_url",
+			mutateEnv: func(t *testing.T) { t.Setenv("MAILER_URL", "bogus://x") },
+			wantErr:   "MAILER_URL",
+		},
+		{
+			name:      "malformed_mailer_url",
+			mutateEnv: func(t *testing.T) { t.Setenv("MAILER_URL", "://bad-mailer") },
+			wantErr:   "MAILER_URL",
+		},
+		{
+			name: "missing_stripe_creds",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("STRIPE_SECRET_KEY", "")
+				t.Setenv("STRIPE_WEBHOOK_SECRET", "")
+			},
+			wantErr: "DevBillingProvider",
+		},
+		{
+			name:      "missing_stripe_price_pro",
+			mutateEnv: func(t *testing.T) { t.Setenv("STRIPE_PRICE_PRO", "") },
+			wantErr:   "STRIPE_PRICE_PRO",
+		},
+		{
+			name:      "http_stripe_api_base_url",
+			mutateEnv: func(t *testing.T) { t.Setenv("STRIPE_API_BASE_URL", "http://attacker.example") },
+			wantErr:   "STRIPE_API_BASE_URL",
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			setFullValidProd(t)
+			tc.mutateEnv(t)
+
+			a, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler)))
+			if err != nil {
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("app.New err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			defer func() { _ = a.Close() }()
+
+			out := &syncStubOutput{StubOutput: consoletest.NewStubOutput()}
+			errOut := &syncStubOutput{StubOutput: consoletest.NewStubOutput()}
+			cio := console.NewConsoleIo(out, errOut, nil)
+			code, runErr := console.NewCommandRunner(a, "cake").Run(
+				context.Background(),
+				[]string{"cake", "server", "-H", "127.0.0.1", "-p", "0"},
+				cio,
+			)
+			if runErr == nil || code == console.CodeSuccess {
+				t.Fatalf("expected cake server to fail closed (%s), got code=%d err=%v out=%s", tc.name, code, runErr, out.text())
+			}
+			if !strings.Contains(runErr.Error(), tc.wantErr) {
+				t.Fatalf("server err = %v, want substring %q", runErr, tc.wantErr)
+			}
+			for _, ephemeral := range []string{"security-salt", "dev.sqlite"} {
+				if _, statErr := os.Stat(filepath.Join(tmpDir, "tmp", ephemeral)); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("production failure %s must not create tmp/%s (err=%v)", tc.name, ephemeral, statErr)
+				}
+			}
+		})
+	}
+
+	// Complete production env (including APP_BASE_URL HTTPS fallback) boots cleanly and emits HSTS header.
+	setFullValidProd(t)
+	t.Setenv("APP_FULL_BASE_URL", "")
+	t.Setenv("APP_BASE_URL", "https://fallback-prod.example.com")
+
+	migApp, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler)))
+	if err != nil {
+		t.Fatalf("app.New migrate: %v", err)
+	}
+	if code, migErr := console.NewCommandRunner(migApp, "cake").Run(
+		context.Background(),
+		[]string{"cake", "migrations", "migrate", "--no-lock"},
+		console.NewConsoleIo(consoletest.NewStubOutput(), consoletest.NewStubOutput(), nil),
+	); migErr != nil || code != console.CodeSuccess {
+		t.Fatalf("migrate failed: code=%d err=%v", code, migErr)
+	}
+	_ = migApp.Close()
+
+	datasource.Drop("default")
+	srvApp, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler)))
+	if err != nil {
+		t.Fatalf("app.New prod server: %v", err)
+	}
+	out := &syncStubOutput{StubOutput: consoletest.NewStubOutput()}
+	errOut := &syncStubOutput{StubOutput: consoletest.NewStubOutput()}
+	cio := console.NewConsoleIo(out, errOut, nil)
+	srvCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	type serverRes struct {
+		code int
+		err  error
+	}
+	done := make(chan serverRes, 1)
+	go func() {
+		c, rErr := console.NewCommandRunner(srvApp, "cake").Run(
+			srvCtx,
+			[]string{"cake", "server", "-H", "127.0.0.1", "-p", "0"},
+			cio,
+		)
+		done <- serverRes{code: c, err: rErr}
+	}()
+
+	var listenURL string
+	re := regexp.MustCompile(`running at (http://[^ ]+/)`)
+	for deadline := time.Now().Add(10 * time.Second); listenURL == "" && time.Now().Before(deadline); {
+		if m := re.FindStringSubmatch(out.text()); m != nil {
+			listenURL = strings.TrimRight(m[1], "/")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if listenURL == "" {
+		t.Fatalf("prod cake server did not start: out=%q err=%q", out.text(), errOut.text())
+	}
+
+	resp, err := (&http.Client{}).Get(listenURL + "/auth/login")
+	if err != nil {
+		t.Fatalf("GET /auth/login on prod server: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got := resp.Header.Get("Strict-Transport-Security"); got != "max-age=31536000; includeSubDomains" {
+		t.Fatalf("Strict-Transport-Security = %q, want max-age=31536000; includeSubDomains", got)
+	}
+
+	cancel()
+	select {
+	case res := <-done:
+		if res.err != nil || res.code != console.CodeSuccess {
+			t.Fatalf("prod server shutdown: code=%d err=%v errOut=%s", res.code, res.err, errOut.text())
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for prod server shutdown")
+	}
+}
+
+func TestAuthPostRateLimitAndHSTS(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "rate-hsts.sqlite")
+	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
+	t.Setenv("SECURITY_SALT", testValidProdSalt)
+	t.Setenv("DEBUG", "false")
+	t.Cleanup(func() {
+		datasource.Drop("default")
+		_ = routing.SetFullBaseURL("")
+	})
+
+	migApp := newTestApp(t)
+	if code, migErr := console.NewCommandRunner(migApp, "cake").Run(
+		context.Background(),
+		[]string{"cake", "migrations", "migrate", "--no-lock"},
+		console.NewConsoleIo(consoletest.NewStubOutput(), consoletest.NewStubOutput(), nil),
+	); migErr != nil || code != console.CodeSuccess {
+		t.Fatalf("migrate failed: code=%d err=%v", code, migErr)
+	}
+	_ = migApp.Close()
+
+	// Production (!debug): HSTS present and 21st POST /auth/login returns 429 + Retry-After.
+	datasource.Drop("default")
+	prodApp := newTestApp(t)
+	if err := prodApp.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	prodSrv := httptest.NewServer(cakehttp.NewServer(prodApp, cakehttp.ServerConfig{}, slog.New(slog.DiscardHandler)))
+	defer prodSrv.Close()
+
+	jar, _ := cookiejar.New(nil)
+	cl := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	getResp, loginHTML := mustGet(t, cl, prodSrv.URL+"/auth/login")
+	if got := getResp.Header.Get("Strict-Transport-Security"); got != "max-age=31536000; includeSubDomains" {
+		t.Fatalf("DEBUG=false HSTS header = %q, want max-age=31536000; includeSubDomains", got)
+	}
+	csrf := extractInputCSRF(t, loginHTML)
+
+	for i := 1; i <= 20; i++ {
+		resp, _ := mustPostForm(t, cl, prodSrv.URL+"/auth/login", map[string]string{
+			"_csrfToken": csrf,
+			"email":      "nobody@example.com",
+			"password":   "wrong-password-123",
+		})
+		if resp.StatusCode == http.StatusTooManyRequests {
+			t.Fatalf("request %d unexpectedly rate limited before default limit 20", i)
+		}
+	}
+	limitedResp, _ := mustPostForm(t, cl, prodSrv.URL+"/auth/login", map[string]string{
+		"_csrfToken": csrf,
+		"email":      "nobody@example.com",
+		"password":   "wrong-password-123",
+	})
+	if limitedResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("21st POST /auth/login = %d, want 429 Too Many Requests", limitedResp.StatusCode)
+	}
+	if strings.TrimSpace(limitedResp.Header.Get("Retry-After")) == "" {
+		t.Fatal("expected Retry-After header on 429 response")
+	}
+	if getAfter, _ := mustGet(t, cl, prodSrv.URL+"/auth/login"); getAfter.StatusCode != http.StatusOK {
+		t.Fatalf("GET /auth/login should not be blocked by POST rate limiter, got %d", getAfter.StatusCode)
+	}
+
+	// Debug mode (DEBUG=true): HSTS must be absent so localhost HTTP dev is never pinned.
+	datasource.Drop("default")
+	t.Setenv("DEBUG", "true")
+	devApp := newTestApp(t)
+	if err := devApp.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("dev Bootstrap: %v", err)
+	}
+	devSrv := httptest.NewServer(cakehttp.NewServer(devApp, cakehttp.ServerConfig{}, slog.New(slog.DiscardHandler)))
+	defer devSrv.Close()
+
+	devResp, _ := mustGet(t, devSrv.Client(), devSrv.URL+"/auth/login")
+	if got := devResp.Header.Get("Strict-Transport-Security"); got != "" {
+		t.Fatalf("DEBUG=true unexpectedly emitted Strict-Transport-Security=%q", got)
+	}
+}
+
+func TestJobsWorkCommandInitializesDBPollRealtimeMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		testutil.SetDefaultDSN(t, dsn)
+		t.Setenv("DEBUG", "false")
+		t.Setenv("SECURITY_SALT", testValidProdSalt)
+		t.Setenv("REALTIME_BROKER", "dbpoll")
+		t.Cleanup(func() {
+			datasource.Drop("default")
+			_ = routing.SetFullBaseURL("")
+		})
+
+		ctx := context.Background()
+		migApp := newTestApp(t)
+		if code, migErr := console.NewCommandRunner(migApp, "cake").Run(
+			ctx,
+			[]string{"cake", "migrations", "migrate", "--no-lock"},
+			console.NewConsoleIo(consoletest.NewStubOutput(), consoletest.NewStubOutput(), nil),
+		); migErr != nil || code != console.CodeSuccess {
+			t.Fatalf("%s: migrate code=%d err=%v", dialect, code, migErr)
+		}
+		_ = migApp.Close()
+
+		// Web process subscribes to workspace realtime events using DBPollBroker.
+		datasource.Drop("default")
+		webApp := newTestApp(t,
+			app.WithDBPollBroker(
+				realtime.WithDBPollInterval(15*time.Millisecond),
+				realtime.WithDBPollRetention(0),
+			),
+		)
+		if err := webApp.Bootstrap(ctx); err != nil {
+			t.Fatalf("%s: web Bootstrap: %v", dialect, err)
+		}
+		if err := webApp.InitJobs(); err != nil {
+			t.Fatalf("%s: web InitJobs: %v", dialect, err)
+		}
+		if err := webApp.InitRealtime(ctx); err != nil {
+			t.Fatalf("%s: web InitRealtime: %v", dialect, err)
+		}
+
+		ws, _, err := webApp.Tenancy().Store().CreateWorkspace(ctx, "user-worker-rt", "Worker RT", "worker-rt")
+		if err != nil {
+			t.Fatalf("%s: CreateWorkspace: %v", dialect, err)
+		}
+		subCh, unsub, err := webApp.Hub().Subscribe(ctx, activity.WorkspaceTopic(ws.ID))
+		if err != nil {
+			t.Fatalf("%s: Subscribe: %v", dialect, err)
+		}
+		defer unsub()
+
+		// Seed a DevBillingProvider subscription and webhook job whose worker handler
+		// calls billing.emitAudit -> activity.Record -> Hub.Publish across DBPollBroker.
+		rawPayload := fmt.Sprintf(`{"id":"evt_worker_rt","type":"customer.subscription.updated","workspace_id":%q,"customer_id":"cus_w","subscription_id":"sub_w","plan_code":"pro","status":"active"}`, ws.ID)
+		dup, err := webApp.Billing().Store().RecordWebhookEventAndEnqueue(ctx, webApp.JobQueue(), billing.BillingEvent{
+			EventID:     "evt_worker_rt",
+			Provider:    billing.ProviderDev,
+			EventType:   "customer.subscription.updated",
+			WorkspaceID: ws.ID,
+			PayloadJSON: rawPayload,
+		})
+		if err != nil || dup {
+			t.Fatalf("%s: RecordWebhookEventAndEnqueue = (%v, %v)", dialect, dup, err)
+		}
+
+		// Dedicated worker process runs `cake jobs work --once` with REALTIME_BROKER=dbpoll.
+		out := consoletest.NewStubOutput()
+		errOut := consoletest.NewStubOutput()
+		workerApp := newTestApp(t)
+		if dp, ok := workerApp.Billing().Provider().(*billing.DevBillingProvider); ok && dp != nil {
+			dp.SetSubscription(billing.ProviderSubscription{
+				ID:          "sub_w",
+				CustomerID:  "cus_w",
+				WorkspaceID: ws.ID,
+				PlanCode:    billing.PlanPro,
+				Status:      billing.StatusActive,
+			})
+		}
+		code, runErr := console.NewCommandRunner(workerApp, "cake").Run(
+			ctx,
+			[]string{"cake", "jobs", "work", "--once"},
+			console.NewConsoleIo(out, errOut, nil),
+		)
+		if runErr != nil || code != console.CodeSuccess || !strings.Contains(out.Output(), "Processed 1 job(s).") {
+			t.Fatalf("%s: cake jobs work --once = (code=%d err=%v out=%s errOut=%s)", dialect, code, runErr, out.Output(), errOut.Output())
+		}
+		if workerApp.Hub() == nil {
+			t.Fatalf("%s: expected jobs work to initialize Hub when REALTIME_BROKER=dbpoll", dialect)
+		}
+		if _, isDBPoll := workerApp.Hub().Broker().(*realtime.DBPollBroker); !isDBPoll {
+			t.Fatalf("%s: expected *realtime.DBPollBroker on workerApp, got %T", dialect, workerApp.Hub().Broker())
+		}
+
+		select {
+		case ev := <-subCh:
+			dataJSON, _ := json.Marshal(ev.Data)
+			if ev.Name != "activity" || !strings.Contains(string(dataJSON), "billing.subscription_updated") {
+				t.Fatalf("%s: expected billing.subscription_updated activity event from worker DBPollBroker, got %+v", dialect, ev)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: timed out waiting for DBPollBroker event published by `cake jobs work --once`", dialect)
 		}
 	})
 }

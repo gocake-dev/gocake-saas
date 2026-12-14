@@ -27,7 +27,7 @@ func run(ctx context.Context, argv []string, io *console.ConsoleIo) (int, error)
 	if isDeployCheck(argv) {
 		opts = append(opts, app.WithDeployCheckMode())
 	}
-	a, err := app.New(opts...)
+	a, err := app.NewWithContext(ctx, opts...)
 	if err != nil {
 		return console.CodeError, err
 	}

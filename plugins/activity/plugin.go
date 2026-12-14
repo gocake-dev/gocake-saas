@@ -229,6 +229,9 @@ func (p *Plugin) Record(ctx context.Context, wsID, actorID, verb, object string,
 	if err != nil {
 		return err
 	}
+	if ev.WorkspaceID == SystemWorkspaceID {
+		return nil
+	}
 	hub := p.resolveHub()
 	if hub == nil {
 		return nil

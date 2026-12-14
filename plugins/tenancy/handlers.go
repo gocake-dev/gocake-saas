@@ -111,6 +111,12 @@ func (c *TenancyController) Invite(ctx context.Context) error {
 	if err := AuthorizeInvite(mem.Role, role); err != nil {
 		return err
 	}
+	if _, verifyErr := c.plugin.store.ensureVerifiedUser(tenantCtx, userID); verifyErr != nil {
+		if errors.Is(verifyErr, ErrEmailNotVerified) {
+			return forbiddenError("Verify your email address before sending workspace invitations.", ErrEmailNotVerified)
+		}
+		return verifyErr
+	}
 	if err := ValidateEmail(email); err != nil {
 		return c.renderMembersError(tenantCtx, ws, mem, userID, http.StatusUnprocessableEntity, err.Error(), email, role)
 	}
@@ -118,6 +124,8 @@ func (c *TenancyController) Invite(ctx context.Context) error {
 	_, inv, err := c.plugin.createInviteAndDispatch(tenantCtx, c.Request(), ws, userID, email, role)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrEmailNotVerified):
+			return forbiddenError("Verify your email address before sending workspace invitations.", ErrEmailNotVerified)
 		case errors.Is(err, ErrForbidden), errors.Is(err, ErrMembershipNotFound):
 			return forbiddenError("You do not have permission to invite members with that role.", ErrForbidden)
 		case errors.Is(err, ErrAlreadyMember):

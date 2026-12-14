@@ -10,7 +10,9 @@ primary_region = "iad"
 [env]
   DEBUG = "false"
   PORT = "8080"
-  TRUST_PROXY = "true"
+  # Behind Fly's proxy, enable proxy trust only alongside an explicit proxy CIDR list:
+  # TRUST_PROXY = "true"
+  # TRUSTED_PROXIES = "<fly-proxy-cidr>"
   REALTIME_BROKER = "dbpoll"
   EMBEDDED_WORKER = "false"
 

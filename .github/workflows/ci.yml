@@ -141,8 +141,11 @@ jobs:
             APP_FULL_BASE_URL="https://saas.example.com" \
             DATABASE_URL="$db_url" \
             MAILER_URL="smtp://user:pass@smtp.example.com:587?tls=true" \
+            MAIL_FROM="noreply@gocake.example" \
             STRIPE_SECRET_KEY="sk_test_ci_placeholder_12345" \
             STRIPE_WEBHOOK_SECRET="whsec_ci_placeholder_12345" \
+            STRIPE_PRICE_PRO="price_test_pro" \
+            STRIPE_PRICE_TEAM="price_test_team" \
             go run ./cmd/cake deploy check --strict --json
           )"
           printf '%s\n' "$check_json" | python3 -c '
@@ -160,8 +163,11 @@ jobs:
             APP_FULL_BASE_URL="https://saas.example.com" \
             DATABASE_URL="$db_url" \
             MAILER_URL="smtp://user:pass@smtp.example.com:587?tls=true" \
+            MAIL_FROM="noreply@gocake.example" \
             STRIPE_SECRET_KEY="sk_test_ci_placeholder_12345" \
             STRIPE_WEBHOOK_SECRET="whsec_ci_placeholder_12345" \
+            STRIPE_PRICE_PRO="price_test_pro" \
+            STRIPE_PRICE_TEAM="price_test_team" \
             go run ./cmd/cake deploy check --strict --json
           )"
           status=$?

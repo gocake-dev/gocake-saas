@@ -24,6 +24,11 @@ const (
 	// DefaultTable is the SQL table storing workspace audit events.
 	DefaultTable = "activity_events"
 
+	// SystemWorkspaceID is the reserved non-tenant workspace_id bucket used to
+	// durably persist platform-level audit events (such as impersonation start
+	// and stop) in activity_events without ever leaking into workspace feeds or SSE.
+	SystemWorkspaceID = "_system"
+
 	// DailyDigestJobKind is the background job kind for daily workspace digests.
 	DailyDigestJobKind = "activity.daily_digest"
 
@@ -112,7 +117,7 @@ type Config struct {
 // WorkspaceTopic returns the server-derived realtime pub/sub topic for wsID.
 func WorkspaceTopic(wsID string) string {
 	id := strings.TrimSpace(wsID)
-	if id == "" {
+	if id == "" || id == SystemWorkspaceID {
 		return ""
 	}
 	return "ws:" + id + ":activity"

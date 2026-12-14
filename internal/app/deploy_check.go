@@ -53,6 +53,12 @@ func (c *deployCheckCommand) Execute(ctx context.Context, args *console.Argument
 		opts.MigrationSource = c.app.migrations
 		if c.app.customMailer && c.app.mailerTransport != nil {
 			opts.TransportFactory = c.app.transportFactory
+		} else if mailURL := strings.TrimSpace(os.Getenv("MAILER_URL")); mailURL != "" {
+			opts.MailerTransport = mailURL
+		} else {
+			// Derive transport strictly from MAILER_URL so standalone
+			// MAILER_TRANSPORT / EMAIL_TRANSPORT overrides never mask a missing DSN.
+			opts.MailerTransport = "debug"
 		}
 	}
 
@@ -95,9 +101,59 @@ func (a *Application) saasDeployChecks(lookup func(string) (string, bool)) []dep
 		lookup = os.LookupEnv
 	}
 	return []deploy.CheckItem{
+		a.checkMailerURL(lookup),
 		a.checkBillingProvider(),
 		checkGitHubOAuthEnv(lookup),
 		checkMailFromEnv(lookup),
+	}
+}
+
+func (a *Application) checkMailerURL(lookup func(string) (string, bool)) deploy.CheckItem {
+	if a != nil && a.customMailer && a.mailerTransport != nil {
+		return deploy.CheckItem{
+			Name:    "mailer_url",
+			Status:  deploy.StatusPass,
+			Message: "Custom mailer transport configured explicitly",
+		}
+	}
+	raw, ok := lookup("MAILER_URL")
+	mailURL := strings.TrimSpace(raw)
+	if !ok || mailURL == "" {
+		if a != nil && a.mailerConfigErr != nil {
+			return deploy.CheckItem{
+				Name:        "mailer_url",
+				Status:      deploy.StatusFail,
+				Message:     a.mailerConfigErr.Error(),
+				Remediation: "Set MAILER_URL to a valid GoCake mailer DSN (e.g. smtp://user:pass@smtp.example.com:587?tls=true).",
+			}
+		}
+		return deploy.CheckItem{
+			Name:    "mailer_url",
+			Status:  deploy.StatusSkip,
+			Message: "Skipped MAILER_URL validation because MAILER_URL is not set",
+		}
+	}
+	if a != nil && a.mailerConfigErr != nil {
+		return deploy.CheckItem{
+			Name:        "mailer_url",
+			Status:      deploy.StatusFail,
+			Message:     a.mailerConfigErr.Error(),
+			Remediation: "Set MAILER_URL to a valid supported mailer DSN (smtp://, resend://, sendgrid://, postmark://, or mail://).",
+		}
+	}
+	if err := validateMailerDSN(mailURL); err != nil {
+		return deploy.CheckItem{
+			Name:        "mailer_url",
+			Status:      deploy.StatusFail,
+			Message:     err.Error(),
+			Remediation: "Set MAILER_URL to a valid supported mailer DSN (smtp://, resend://, sendgrid://, postmark://, or mail://).",
+		}
+	}
+	scheme, _, _ := strings.Cut(mailURL, "://")
+	return deploy.CheckItem{
+		Name:    "mailer_url",
+		Status:  deploy.StatusPass,
+		Message: fmt.Sprintf("MAILER_URL is valid (scheme: %s)", strings.ToLower(strings.TrimSpace(scheme))),
 	}
 }
 
@@ -114,7 +170,7 @@ func (a *Application) checkBillingProvider() deploy.CheckItem {
 			Name:        "billing_provider",
 			Status:      deploy.StatusFail,
 			Message:     err.Error(),
-			Remediation: "Configure STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET (plus STRIPE_PRICE_PRO / STRIPE_PRICE_TEAM) before deploying.",
+			Remediation: "Configure STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_PRO, STRIPE_PRICE_TEAM, and an https:// STRIPE_API_BASE_URL (if set) before deploying.",
 		}
 	}
 	providerName := "custom"
@@ -169,9 +225,10 @@ func checkMailFromEnv(lookup func(string) (string, bool)) deploy.CheckItem {
 	trimmed := strings.TrimSpace(raw)
 	if !ok || trimmed == "" {
 		return deploy.CheckItem{
-			Name:    "mail_from",
-			Status:  deploy.StatusPass,
-			Message: "MAIL_FROM is unset (defaulting to noreply@example.com)",
+			Name:        "mail_from",
+			Status:      deploy.StatusWarn,
+			Message:     "MAIL_FROM is unset (defaulting to noreply@example.com)",
+			Remediation: "Set MAIL_FROM to a verified sender email address on your sending domain (e.g. noreply@yourdomain.com).",
 		}
 	}
 	msg, err := mailer.NewMessage()

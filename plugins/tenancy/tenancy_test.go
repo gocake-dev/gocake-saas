@@ -1709,3 +1709,209 @@ func TestAdminWorkspacesControllerDisablesAddAndDelete3DB(t *testing.T) {
 		}
 	})
 }
+
+func TestInviteLinkIgnoresHostHeaderAndRequiresBaseURL3DB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		users := newStubUserDirectory(
+			stubUser{id: "owner-1", email: "owner1@example.com", verified: true},
+		)
+		mem := mailer.NewMemoryTransport()
+		env := setupStandaloneTenancyEnv(t, dsn, users, mem, nil, func(cfg *tenancy.Config) {
+			cfg.BaseURL = "https://trusted.tenancy.test"
+		})
+
+		ws, _, err := env.plug.Store().CreateWorkspace(ctx, "owner-1", "Host Test", "host-test")
+		if err != nil {
+			t.Fatalf("%s: CreateWorkspace: %v", dialect, err)
+		}
+
+		noJarCl := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		getReq, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/w/"+ws.Slug+"/members", nil)
+		getReq.AddCookie(&http.Cookie{Name: testUserCookieName, Value: "owner-1"})
+		getResp, err := noJarCl.Do(getReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		getBody, _ := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		m := csrfHiddenRe.FindSubmatch(getBody)
+		if len(m) != 2 {
+			t.Fatalf("%s: missing CSRF token on members page", dialect)
+		}
+		csrf := html.UnescapeString(string(m[1]))
+
+		// Spoofed Host: evil.tld MUST NOT appear in queued invite email links.
+		form := url.Values{
+			"_csrfToken": {csrf},
+			"email":      {"invitee@example.com"},
+			"role":       {tenancy.RoleMember},
+		}
+		invReq, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/w/"+ws.Slug+"/invites", strings.NewReader(form.Encode()))
+		invReq.Host = "evil.tld"
+		invReq.AddCookie(&http.Cookie{Name: testUserCookieName, Value: "owner-1"})
+		for _, c := range getResp.Cookies() {
+			invReq.AddCookie(c)
+		}
+		invReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		invResp, err := noJarCl.Do(invReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = invResp.Body.Close()
+		if invResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: POST /invites = %d, want 302", dialect, invResp.StatusCode)
+		}
+		if processed, runErr := jobs.RunAllPending(ctx, env.conn, env.reg); runErr != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending = (%d, %v), want (1, nil)", dialect, processed, runErr)
+		}
+		mem.AssertCount(t, 1)
+		msg := mem.Last()
+		textBody := msg.GetBodyText()
+		htmlBody := msg.GetBodyHtml()
+		if !strings.Contains(textBody, "https://trusted.tenancy.test/invites/accept?token=") ||
+			strings.Contains(textBody, "evil.tld") || strings.Contains(htmlBody, "evil.tld") {
+			t.Fatalf("%s: invite email poisoned or used wrong base URL:\ntext=%s\nhtml=%s", dialect, textBody, htmlBody)
+		}
+	})
+
+	// Empty BaseURL fails closed instead of falling back to Host header.
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		users := newStubUserDirectory(
+			stubUser{id: "owner-1", email: "owner1@example.com", verified: true},
+		)
+		mem := mailer.NewMemoryTransport()
+		noBaseEnv := setupStandaloneTenancyEnv(t, dsn, users, mem, nil, func(cfg *tenancy.Config) {
+			cfg.BaseURL = ""
+		})
+		_ = routing.SetFullBaseURL("")
+		ws, _, err := noBaseEnv.plug.Store().CreateWorkspace(ctx, "owner-1", "No Base", "no-base")
+		if err != nil {
+			t.Fatalf("%s: CreateWorkspace: %v", dialect, err)
+		}
+		noJarCl := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		g2, _ := http.NewRequest(http.MethodGet, noBaseEnv.srv.URL+"/w/"+ws.Slug+"/members", nil)
+		g2.AddCookie(&http.Cookie{Name: testUserCookieName, Value: "owner-1"})
+		r2, err := noJarCl.Do(g2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, _ := io.ReadAll(r2.Body)
+		_ = r2.Body.Close()
+		m2 := csrfHiddenRe.FindSubmatch(b2)
+		if len(m2) != 2 {
+			t.Fatalf("%s: missing CSRF token on members page (no base)", dialect)
+		}
+		f2 := url.Values{
+			"_csrfToken": {html.UnescapeString(string(m2[1]))},
+			"email":      {"second@example.com"},
+			"role":       {tenancy.RoleMember},
+		}
+		invReq2, _ := http.NewRequest(http.MethodPost, noBaseEnv.srv.URL+"/w/"+ws.Slug+"/invites", strings.NewReader(f2.Encode()))
+		invReq2.Host = "evil.tld"
+		invReq2.AddCookie(&http.Cookie{Name: testUserCookieName, Value: "owner-1"})
+		for _, c := range r2.Cookies() {
+			invReq2.AddCookie(c)
+		}
+		invReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		invResp2, err := noJarCl.Do(invReq2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = invResp2.Body.Close()
+		if invResp2.StatusCode == http.StatusFound {
+			t.Fatalf("%s: expected error when BaseURL is empty, got 302", dialect)
+		}
+		pending, err := noBaseEnv.plug.Store().ListPendingInvites(ctx, ws.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range pending {
+			if p.Email == "second@example.com" {
+				t.Fatalf("%s: invite row should have rolled back when BaseURL missing", dialect)
+			}
+		}
+		if _, err := jobs.RunAllPending(ctx, noBaseEnv.conn, noBaseEnv.reg); err != nil {
+			t.Fatal(err)
+		}
+		mem.AssertCount(t, 0)
+	})
+}
+
+func TestUnverifiedInviterRejected3DB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		users := newStubUserDirectory(
+			stubUser{id: "unverified-owner", email: "unverified@example.com", verified: false},
+		)
+		mem := mailer.NewMemoryTransport()
+		env := setupStandaloneTenancyEnv(t, dsn, users, mem, nil)
+
+		ws, _, err := env.plug.Store().CreateWorkspace(ctx, "unverified-owner", "Unverified Org", "unverified-org")
+		if err != nil {
+			t.Fatalf("%s: CreateWorkspace: %v", dialect, err)
+		}
+
+		if _, _, err := env.plug.Store().CreateInvite(ctx, ws.ID, "unverified-owner", "target@example.com", tenancy.RoleMember, time.Hour); !errors.Is(err, tenancy.ErrEmailNotVerified) {
+			t.Fatalf("%s: Store.CreateInvite unverified owner = %v, want ErrEmailNotVerified", dialect, err)
+		}
+
+		jar, _ := cookiejar.New(nil)
+		cl := &http.Client{
+			Jar: jar,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		getReq, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/w/"+ws.Slug+"/members", nil)
+		getReq.AddCookie(&http.Cookie{Name: testUserCookieName, Value: "unverified-owner"})
+		getResp, err := cl.Do(getReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		getBody, _ := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		m := csrfHiddenRe.FindSubmatch(getBody)
+		if len(m) != 2 {
+			t.Fatalf("%s: missing CSRF token", dialect)
+		}
+
+		form := url.Values{
+			"_csrfToken": {html.UnescapeString(string(m[1]))},
+			"email":      {"target@example.com"},
+			"role":       {tenancy.RoleMember},
+		}
+		invReq, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/w/"+ws.Slug+"/invites", strings.NewReader(form.Encode()))
+		invReq.AddCookie(&http.Cookie{Name: testUserCookieName, Value: "unverified-owner"})
+		invReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		invResp, err := cl.Do(invReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		invBody, _ := io.ReadAll(invResp.Body)
+		_ = invResp.Body.Close()
+		if invResp.StatusCode != http.StatusForbidden || !strings.Contains(string(invBody), "Verify your email address before sending workspace invitations.") {
+			t.Fatalf("%s: unverified POST /invites = (%d, %q), want 403", dialect, invResp.StatusCode, string(invBody))
+		}
+		pending, err := env.plug.Store().ListPendingInvites(ctx, ws.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) != 0 {
+			t.Fatalf("%s: expected 0 pending invites for unverified inviter, got %+v", dialect, pending)
+		}
+		if processed, runErr := jobs.RunAllPending(ctx, env.conn, env.reg); runErr != nil || processed != 0 {
+			t.Fatalf("%s: expected 0 queued invite jobs, got (%d, %v)", dialect, processed, runErr)
+		}
+		mem.AssertCount(t, 0)
+	})
+}

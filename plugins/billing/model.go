@@ -17,8 +17,6 @@ import (
 	"github.com/gocake-dev/gocake/utility"
 )
 
-var errDuplicateBillingEvent = errors.New("billing: duplicate webhook event")
-
 // Subscription represents a workspace's billing plan and provider state in
 // the subscriptions table.
 type Subscription struct {
@@ -420,10 +418,14 @@ func (s *Store) FindBillingEventByEventID(ctx context.Context, eventID string) (
 		First(ctx)
 }
 
+var errBillingEventExists = errors.New("billing: webhook event already recorded")
+
 // RecordWebhookEventAndEnqueue inserts ev into billing_events and enqueues a
 // WebhookProcessJobKind job inside a single atomic database transaction.
-// If an event with the same event_id already exists, the transaction rolls back
-// cleanly and (true, nil) is returned so webhook endpoints remain idempotent.
+// When ev.EventID already exists, it returns duplicate=true; if the stored row
+// has processed_at IS NULL (e.g. a previous delivery exhausted retries during a
+// transient provider outage), it re-enqueues a processing job unless one is
+// already active.
 func (s *Store) RecordWebhookEventAndEnqueue(ctx context.Context, q *jobs.Queue, ev BillingEvent) (duplicate bool, err error) {
 	ev.EventID = strings.TrimSpace(ev.EventID)
 	if ev.EventID == "" {
@@ -447,43 +449,154 @@ func (s *Store) RecordWebhookEventAndEnqueue(ctx context.Context, q *jobs.Queue,
 		return false, err
 	}
 
-	err = retrySQLiteBusy(ctx, conn, func() error {
+	// Phase 1: insert new billing_events row + enqueue job atomically.
+	// If event_id already exists, return errBillingEventExists so this
+	// transaction finishes and releases any failed-INSERT S/gap locks (preventing
+	// InnoDB 1213 S->X deadlocks under concurrent duplicate webhook deliveries)
+	// before Phase 2 locks and checks processed_at.
+	err = retryBillingTx(ctx, conn, func() error {
 		return s.withTx(ctx, conn, func(txCtx context.Context) error {
 			now := s.now()
 			qi := conn.QuoteIdentifier
-			insertSQL := fmt.Sprintf(
-				"INSERT INTO %s (%s, %s, %s, %s, %s, %s, %s, %s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-				qi("billing_events"),
-				qi("id"), qi("event_id"), qi("provider"), qi("event_type"),
-				qi("workspace_id"), qi("payload_json"), qi("processed_at"), qi("created_at"),
-			)
 			nowTyped := database.Typed(now, "datetimefractional")
-			if _, execErr := conn.Execute(
-				txCtx, insertSQL,
+			alreadyExists, insertErr := insertBillingEventTx(
+				txCtx, conn, qi,
 				ev.ID, ev.EventID, ev.Provider, ev.EventType,
-				ev.WorkspaceID, ev.PayloadJSON, nil, nowTyped,
-			); execErr != nil {
-				if database.IsUniqueViolation(execErr) {
-					return errDuplicateBillingEvent
-				}
-				return execErr
+				ev.WorkspaceID, ev.PayloadJSON, nowTyped,
+			)
+			if insertErr != nil {
+				return insertErr
 			}
+			if alreadyExists {
+				return errBillingEventExists
+			}
+			return enqueueWebhookJobTx(txCtx, q, ev.EventID)
+		})
+	})
+	if err == nil {
+		return false, nil
+	}
+	if !errors.Is(err, errBillingEventExists) {
+		return false, err
+	}
 
-			if _, enqErr := q.Enqueue(txCtx, WebhookProcessJobKind, WebhookProcessPayload{
-				EventID: ev.EventID,
-			}); enqErr != nil {
-				return enqErr
+	// Phase 2: existing event_id. Acquire row X-lock in a clean transaction and
+	// re-enqueue only if processed_at IS NULL and no active job exists.
+	err = retryBillingTx(ctx, conn, func() error {
+		return s.withTx(ctx, conn, func(txCtx context.Context) error {
+			existing, lockErr := s.lockBillingEventTx(txCtx, conn, ev.EventID)
+			if lockErr != nil {
+				return lockErr
 			}
-			return nil
+			if existing == nil || existing.ProcessedAt != nil {
+				return nil
+			}
+			return enqueueWebhookJobTx(txCtx, q, ev.EventID)
 		})
 	})
 	if err != nil {
-		if errors.Is(err, errDuplicateBillingEvent) {
-			return true, nil
-		}
 		return false, err
 	}
-	return false, nil
+	return true, nil
+}
+
+func retryBillingTx(ctx context.Context, conn *database.Connection, fn func() error) error {
+	if conn != nil && conn.Driver().Name() == "Mysql" {
+		const maxTries = 25
+		wait := 5 * time.Millisecond
+		for attempt := 0; ; attempt++ {
+			err := fn()
+			if err == nil || attempt >= maxTries || !isMySQLDeadlockErr(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			wait = min(wait*2, 50*time.Millisecond)
+		}
+	}
+	return retrySQLiteBusy(ctx, conn, fn)
+}
+
+func isMySQLDeadlockErr(err error) bool {
+	if errors.Is(err, sql.ErrTxDone) {
+		return false
+	}
+	codeStr, ok := database.DriverErrorCode(err)
+	if !ok {
+		return false
+	}
+	return codeStr == "1213" || codeStr == "1205"
+}
+
+func insertBillingEventTx(
+	txCtx context.Context,
+	conn *database.Connection,
+	qi func(string) string,
+	id, eventID, provider, eventType, workspaceID, payloadJSON string,
+	createdTyped any,
+) (alreadyExists bool, err error) {
+	cols := fmt.Sprintf(
+		"(%s, %s, %s, %s, %s, %s, %s, %s)",
+		qi("id"), qi("event_id"), qi("provider"), qi("event_type"),
+		qi("workspace_id"), qi("payload_json"), qi("processed_at"), qi("created_at"),
+	)
+	switch conn.Driver().Name() {
+	case "Sqlite", "Postgres":
+		// ON CONFLICT DO NOTHING keeps PostgreSQL transactions un-aborted on
+		// redelivery so we can inspect processed_at and re-enqueue if needed.
+		query := fmt.Sprintf(
+			"INSERT INTO %s %s VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (%s) DO NOTHING",
+			qi("billing_events"), cols, qi("event_id"),
+		)
+		res, execErr := conn.Execute(
+			txCtx, query,
+			id, eventID, provider, eventType, workspaceID, payloadJSON, nil, createdTyped,
+		)
+		if execErr != nil {
+			return false, execErr
+		}
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return false, affErr
+		}
+		return affected == 0, nil
+	case "Mysql":
+		query := fmt.Sprintf(
+			"INSERT INTO %s %s VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			qi("billing_events"), cols,
+		)
+		if _, execErr := conn.Execute(
+			txCtx, query,
+			id, eventID, provider, eventType, workspaceID, payloadJSON, nil, createdTyped,
+		); execErr != nil {
+			if database.IsUniqueViolation(execErr) {
+				return true, nil
+			}
+			return false, execErr
+		}
+		return false, nil
+	default:
+		return false, fmt.Errorf("billing: unsupported database driver %q for webhook event insert", conn.Driver().Name())
+	}
+}
+
+func enqueueWebhookJobTx(txCtx context.Context, q *jobs.Queue, eventID string) error {
+	_, err := q.Enqueue(
+		txCtx,
+		WebhookProcessJobKind,
+		WebhookProcessPayload{EventID: eventID},
+		jobs.WithMaxAttempts(WebhookMaxAttempts),
+		jobs.WithUniqueKey("billing.webhook:"+eventID),
+	)
+	if errors.Is(err, jobs.ErrDuplicateJob) {
+		return nil
+	}
+	return err
 }
 
 // MarkBillingEventProcessed sets processed_at (and optional resolved workspace_id)

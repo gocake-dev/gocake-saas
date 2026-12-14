@@ -28,8 +28,11 @@ func TestCakeCLIDeployCheckEndToEnd(t *testing.T) {
 	t.Setenv("SECURITY_SALT", salt)
 	t.Setenv("APP_FULL_BASE_URL", "https://cli-test.example.com")
 	t.Setenv("MAILER_URL", "smtp://user:pass@smtp.example.com:587?tls=true")
+	t.Setenv("MAIL_FROM", "noreply@cli-test.example.com")
 	t.Setenv("STRIPE_SECRET_KEY", "sk_test_cli_12345")
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_cli_12345")
+	t.Setenv("STRIPE_PRICE_PRO", "price_cli_pro_123")
+	t.Setenv("STRIPE_PRICE_TEAM", "price_cli_team_123")
 	t.Setenv("GOCAKE_DEV_PORT", "")
 
 	runArgs := func(args ...string) (int, string, string, error) {
