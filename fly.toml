@@ -10,9 +10,9 @@ primary_region = "iad"
 [env]
   DEBUG = "false"
   PORT = "8080"
-  # Behind Fly's proxy, enable proxy trust only alongside an explicit proxy CIDR list:
-  # TRUST_PROXY = "true"
-  # TRUSTED_PROXIES = "<fly-proxy-cidr>"
+  # Trust only Fly.io's internal proxy network (6PN IPv6 + private IPv4) so
+  # ClientIPAddr per-IP rate limiting and X-Forwarded-Proto work safely behind Fly.
+  TRUSTED_PROXIES = "172.16.0.0/12,fdaa::/16"
   REALTIME_BROKER = "dbpoll"
   EMBEDDED_WORKER = "false"
 

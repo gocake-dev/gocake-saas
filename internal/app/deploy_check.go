@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
+	"github.com/gocake-dev/gocake/cakehttp"
 	"github.com/gocake-dev/gocake/console"
 	"github.com/gocake-dev/gocake/deploy"
 	"github.com/gocake-dev/gocake/mailer"
@@ -105,6 +107,7 @@ func (a *Application) saasDeployChecks(lookup func(string) (string, bool)) []dep
 		a.checkBillingProvider(),
 		checkGitHubOAuthEnv(lookup),
 		checkMailFromEnv(lookup),
+		checkProxyTrustEnv(lookup),
 	}
 }
 
@@ -252,6 +255,56 @@ func checkMailFromEnv(lookup func(string) (string, bool)) deploy.CheckItem {
 		Name:    "mail_from",
 		Status:  deploy.StatusPass,
 		Message: fmt.Sprintf("MAIL_FROM is set (%s)", trimmed),
+	}
+}
+
+func checkProxyTrustEnv(lookup func(string) (string, bool)) deploy.CheckItem {
+	trustedRaw, hasTrusted := lookup(defaultTrustedProxyLookups)
+	trusted := strings.TrimSpace(trustedRaw)
+	if hasTrusted && trusted != "" {
+		prefixes, err := cakehttp.ParseTrustedProxies(trusted)
+		if err != nil {
+			return deploy.CheckItem{
+				Name:        "proxy_trust",
+				Status:      deploy.StatusFail,
+				Message:     fmt.Sprintf("TRUSTED_PROXIES is invalid: %v", err),
+				Remediation: "Set TRUSTED_PROXIES to a comma-separated list of reverse-proxy IPs or CIDRs (e.g. 172.16.0.0/12,fdaa::/16 on Fly.io).",
+			}
+		}
+		return deploy.CheckItem{
+			Name:    "proxy_trust",
+			Status:  deploy.StatusPass,
+			Message: fmt.Sprintf("TRUSTED_PROXIES configured (%d prefix(es))", len(prefixes)),
+		}
+	}
+
+	trustProxyRaw, hasTrustProxy := lookup("TRUST_PROXY")
+	trustProxyStr := strings.TrimSpace(trustProxyRaw)
+	if hasTrustProxy && trustProxyStr != "" {
+		enabled, err := strconv.ParseBool(trustProxyStr)
+		if err != nil {
+			return deploy.CheckItem{
+				Name:        "proxy_trust",
+				Status:      deploy.StatusFail,
+				Message:     fmt.Sprintf("TRUST_PROXY is invalid: %v", err),
+				Remediation: "Prefer setting TRUSTED_PROXIES to explicit reverse-proxy CIDRs instead of blanket TRUST_PROXY.",
+			}
+		}
+		if enabled {
+			return deploy.CheckItem{
+				Name:        "proxy_trust",
+				Status:      deploy.StatusWarn,
+				Message:     "TRUST_PROXY=true without TRUSTED_PROXIES trusts X-Forwarded-* headers from any peer",
+				Remediation: "Set TRUSTED_PROXIES to your reverse proxy's explicit IP/CIDR list (e.g. 172.16.0.0/12,fdaa::/16 on Fly.io).",
+			}
+		}
+	}
+
+	return deploy.CheckItem{
+		Name:        "proxy_trust",
+		Status:      deploy.StatusWarn,
+		Message:     "TRUSTED_PROXIES is unset (behind a reverse proxy, all clients will share a single auth rate-limit bucket)",
+		Remediation: "Set TRUSTED_PROXIES to your reverse proxy's explicit IP/CIDR list (e.g. 172.16.0.0/12,fdaa::/16 on Fly.io).",
 	}
 }
 

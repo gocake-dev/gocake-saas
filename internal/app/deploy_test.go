@@ -61,6 +61,8 @@ func setValidProdEnv(t *testing.T, dsn string) {
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_prod_check_1234567890")
 	t.Setenv("STRIPE_PRICE_PRO", "price_pro_123")
 	t.Setenv("STRIPE_PRICE_TEAM", "price_team_123")
+	t.Setenv("TRUSTED_PROXIES", "172.16.0.0/12,fdaa::/16")
+	t.Setenv("TRUST_PROXY", "")
 	t.Setenv("GITHUB_CLIENT_ID", "")
 	t.Setenv("GITHUB_CLIENT_SECRET", "")
 	t.Setenv("GOCAKE_DEV_PORT", "")
@@ -155,6 +157,7 @@ func TestDeployCheckStrictMultiDB(t *testing.T) {
 			"billing_provider",
 			"github_oauth",
 			"mail_from",
+			"proxy_trust",
 		} {
 			if item := findCheckItem(t, valid.Items, name); item.Status != deploy.StatusPass {
 				t.Fatalf("%s check %q status = %s, want pass (%+v)", dialect, name, item.Status, item)
@@ -335,6 +338,29 @@ func TestDeployCheckStrictRejectsMisconfigurations(t *testing.T) {
 				t.Setenv("MAIL_FROM", "not-an-email")
 			},
 			wantItem: "mail_from",
+		},
+		{
+			name: "unset_proxy_trust",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("TRUSTED_PROXIES", "")
+				t.Setenv("TRUST_PROXY", "")
+			},
+			wantItem: "proxy_trust",
+		},
+		{
+			name: "invalid_trusted_proxies",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("TRUSTED_PROXIES", "not-a-cidr")
+			},
+			wantItem: "proxy_trust",
+		},
+		{
+			name: "blanket_trust_proxy_without_cidrs",
+			mutateEnv: func(t *testing.T) {
+				t.Setenv("TRUSTED_PROXIES", "")
+				t.Setenv("TRUST_PROXY", "true")
+			},
+			wantItem: "proxy_trust",
 		},
 	}
 
@@ -591,6 +617,7 @@ func TestDeploymentArtifactsInSyncWithCLI(t *testing.T) {
 	flyTOML := string(flyRaw)
 	for _, want := range []string{
 		`app = "gocake-saas"`,
+		`TRUSTED_PROXIES = "172.16.0.0/12,fdaa::/16"`,
 		`REALTIME_BROKER = "dbpoll"`,
 		`EMBEDDED_WORKER = "false"`,
 		`release_command = "migrations migrate"`,
@@ -634,5 +661,47 @@ func TestDeploymentArtifactsInSyncWithCLI(t *testing.T) {
 		if !cmds.Has(cmdName) {
 			t.Errorf("CLI missing command %q referenced by deployment config", cmdName)
 		}
+	}
+}
+
+func TestProductionSessionCookieSecureWithoutProxyHeaders(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "session-secure.sqlite")
+	setValidProdEnv(t, "sqlite:///"+dbPath)
+	t.Setenv("TRUSTED_PROXIES", "")
+	t.Setenv("TRUST_PROXY", "")
+
+	prodApp, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler)))
+	if err != nil {
+		t.Fatalf("app.New prod: %v", err)
+	}
+	defer func() { _ = prodApp.Close() }()
+	if err := prodApp.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap prod: %v", err)
+	}
+	cfg, err := prodApp.ServerConfig()
+	if err != nil {
+		t.Fatalf("ServerConfig prod: %v", err)
+	}
+	if !cfg.Session.Secure {
+		t.Fatalf("expected Session.Secure=true when DEBUG=false and APP_FULL_BASE_URL is https")
+	}
+
+	// Debug mode must keep Session.Secure=false so local HTTP development works.
+	t.Setenv("DEBUG", "true")
+	datasource.Drop("default")
+	devApp, err := app.New(app.WithLogger(slog.New(slog.DiscardHandler)))
+	if err != nil {
+		t.Fatalf("app.New dev: %v", err)
+	}
+	defer func() { _ = devApp.Close() }()
+	if err := devApp.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap dev: %v", err)
+	}
+	devCfg, err := devApp.ServerConfig()
+	if err != nil {
+		t.Fatalf("ServerConfig dev: %v", err)
+	}
+	if devCfg.Session.Secure {
+		t.Fatalf("expected Session.Secure=false when DEBUG=true")
 	}
 }

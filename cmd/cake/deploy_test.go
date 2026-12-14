@@ -33,6 +33,8 @@ func TestCakeCLIDeployCheckEndToEnd(t *testing.T) {
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_cli_12345")
 	t.Setenv("STRIPE_PRICE_PRO", "price_cli_pro_123")
 	t.Setenv("STRIPE_PRICE_TEAM", "price_cli_team_123")
+	t.Setenv("TRUSTED_PROXIES", "172.16.0.0/12,fdaa::/16")
+	t.Setenv("TRUST_PROXY", "")
 	t.Setenv("GOCAKE_DEV_PORT", "")
 
 	runArgs := func(args ...string) (int, string, string, error) {

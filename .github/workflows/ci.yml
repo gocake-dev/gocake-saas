@@ -146,6 +146,7 @@ jobs:
             STRIPE_WEBHOOK_SECRET="whsec_ci_placeholder_12345" \
             STRIPE_PRICE_PRO="price_test_pro" \
             STRIPE_PRICE_TEAM="price_test_team" \
+            TRUSTED_PROXIES="172.16.0.0/12,fdaa::/16" \
             go run ./cmd/cake deploy check --strict --json
           )"
           printf '%s\n' "$check_json" | python3 -c '
@@ -168,6 +169,7 @@ jobs:
             STRIPE_WEBHOOK_SECRET="whsec_ci_placeholder_12345" \
             STRIPE_PRICE_PRO="price_test_pro" \
             STRIPE_PRICE_TEAM="price_test_team" \
+            TRUSTED_PROXIES="172.16.0.0/12,fdaa::/16" \
             go run ./cmd/cake deploy check --strict --json
           )"
           status=$?

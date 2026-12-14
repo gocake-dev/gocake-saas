@@ -1270,6 +1270,9 @@ func (a *Application) ServerConfig() (cakehttp.ServerConfig, error) {
 	if a.sessionHandler != nil {
 		cfg.Session.Handler = a.sessionHandler
 	}
+	if a.shouldSecureCSRFCookie() {
+		cfg.Session.Secure = true
+	}
 	return cfg, nil
 }
 
