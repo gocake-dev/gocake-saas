@@ -70,6 +70,15 @@ func (c *BillingController) Checkout(ctx context.Context) error {
 		return c.handleFreePlanSelection(ctx, wsID, slug, userID, existing)
 	}
 
+	// Active/trialing non-dev workspaces must manage plan changes in the
+	// Billing Portal instead of creating duplicate Checkout subscriptions.
+	if !c.plugin.IsDevProvider() &&
+		existing.IsActivePlan() &&
+		strings.TrimSpace(existing.ProviderSubscriptionID) != "" &&
+		strings.TrimSpace(existing.ProviderCustomerID) != "" {
+		return c.redirectToPortal(ctx, wsID, slug, existing.ProviderCustomerID)
+	}
+
 	baseURL := c.plugin.resolveBaseURL(c.Request())
 	successURL := baseURL + "/w/" + slug + "/billing?checkout=success"
 	cancelURL := baseURL + "/w/" + slug + "/billing?checkout=cancel"
@@ -122,24 +131,7 @@ func (c *BillingController) Portal(ctx context.Context) error {
 		return c.renderBillingError(ctx, wsID, slug, role, http.StatusUnprocessableEntity, "No active billing customer account exists yet. Upgrade to a paid plan first.")
 	}
 
-	returnURL := "/w/" + slug + "/billing"
-	if base := c.plugin.resolveBaseURL(c.Request()); base != "" {
-		returnURL = base + returnURL
-	}
-	sess, err := c.plugin.provider.CreatePortalSession(ctx, PortalRequest{
-		WorkspaceID:   wsID,
-		WorkspaceSlug: slug,
-		CustomerID:    existing.ProviderCustomerID,
-		ReturnURL:     returnURL,
-	})
-	if err != nil {
-		return err
-	}
-	safeURL, err := validateProviderRedirectURL(sess.URL, c.plugin.IsDevProvider())
-	if err != nil {
-		return err
-	}
-	return c.redirectExternalOrLocal(safeURL)
+	return c.redirectToPortal(ctx, wsID, slug, existing.ProviderCustomerID)
 }
 
 // Webhook handles POST /webhooks/billing with raw-byte HMAC signature verification
@@ -256,27 +248,31 @@ func (c *BillingController) handleFreePlanSelection(ctx context.Context, wsID, s
 		return c.Redirect("/w/" + slug + "/billing")
 	}
 	if strings.TrimSpace(existing.ProviderCustomerID) != "" {
-		returnURL := "/w/" + slug + "/billing"
-		if base := c.plugin.resolveBaseURL(c.Request()); base != "" {
-			returnURL = base + returnURL
-		}
-		sess, err := c.plugin.provider.CreatePortalSession(ctx, PortalRequest{
-			WorkspaceID:   wsID,
-			WorkspaceSlug: slug,
-			CustomerID:    existing.ProviderCustomerID,
-			ReturnURL:     returnURL,
-		})
-		if err != nil {
-			return err
-		}
-		safeURL, err := validateProviderRedirectURL(sess.URL, false)
-		if err != nil {
-			return err
-		}
-		return c.redirectExternalOrLocal(safeURL)
+		return c.redirectToPortal(ctx, wsID, slug, existing.ProviderCustomerID)
 	}
 	c.Flash().Info("This workspace is already on the Free plan.")
 	return c.Redirect("/w/" + slug + "/billing")
+}
+
+func (c *BillingController) redirectToPortal(ctx context.Context, wsID, slug, customerID string) error {
+	returnURL := "/w/" + slug + "/billing"
+	if base := c.plugin.resolveBaseURL(c.Request()); base != "" {
+		returnURL = base + returnURL
+	}
+	sess, err := c.plugin.provider.CreatePortalSession(ctx, PortalRequest{
+		WorkspaceID:   wsID,
+		WorkspaceSlug: slug,
+		CustomerID:    strings.TrimSpace(customerID),
+		ReturnURL:     returnURL,
+	})
+	if err != nil {
+		return err
+	}
+	safeURL, err := validateProviderRedirectURL(sess.URL, c.plugin.IsDevProvider())
+	if err != nil {
+		return err
+	}
+	return c.redirectExternalOrLocal(safeURL)
 }
 
 func (c *BillingController) applyDevCheckout(ctx context.Context, wsID, userID string, planDef PlanDefinition, existing *Subscription) error {

@@ -55,6 +55,7 @@ type mockStripeServer struct {
 	subWorkspaceID string
 	subCustomerID  string
 	subPeriodEnd   int64
+	subsByID       map[string]billing.ProviderSubscription
 	checkoutCalls  int
 	portalCalls    int
 	fetchCalls     int
@@ -96,6 +97,11 @@ func newMockStripeServer(t *testing.T) *mockStripeServer {
 		m.mu.Unlock()
 
 		if failCode >= 400 {
+			if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/subscriptions/") {
+				m.mu.Lock()
+				m.fetchCalls++
+				m.mu.Unlock()
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(failCode)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -130,15 +136,26 @@ func newMockStripeServer(t *testing.T) *mockStripeServer {
 				"url": portalURL,
 			})
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/subscriptions/"):
+			subID := strings.TrimPrefix(r.URL.Path, "/v1/subscriptions/")
 			m.mu.Lock()
 			m.fetchCalls++
+			byID, hasOverride := m.subsByID[subID]
 			m.mu.Unlock()
 			if oversize {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write(bytes.Repeat([]byte(" "), (1<<20)+128))
 				return
 			}
-			subID := strings.TrimPrefix(r.URL.Path, "/v1/subscriptions/")
+			if hasOverride {
+				subCust = byID.CustomerID
+				subStatus = byID.Status
+				subWS = byID.WorkspaceID
+				subPlan = byID.PlanCode
+				subPriceID = byID.PriceID
+				if byID.CurrentPeriodEnd != nil && !byID.CurrentPeriodEnd.IsZero() {
+					subEnd = byID.CurrentPeriodEnd.UTC().Unix()
+				}
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":                 subID,
@@ -177,6 +194,37 @@ func (m *mockStripeServer) setSubscription(status, plan, priceID, wsID, custID s
 	m.subPriceID = priceID
 	m.subWorkspaceID = wsID
 	m.subCustomerID = custID
+}
+
+func (m *mockStripeServer) setSubscriptionForID(sub billing.ProviderSubscription) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.subsByID == nil {
+		m.subsByID = make(map[string]billing.ProviderSubscription)
+	}
+	m.subsByID[sub.ID] = sub
+}
+
+func (m *mockStripeServer) setFailStatusCode(code int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failStatusCode = code
+}
+
+func (m *mockStripeServer) counts() (checkoutCalls, portalCalls, fetchCalls int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.checkoutCalls, m.portalCalls, m.fetchCalls
+}
+
+func (m *mockStripeServer) lastFormValues() url.Values {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	copied := make(url.Values, len(m.lastForm))
+	for k, v := range m.lastForm {
+		copied[k] = append([]string(nil), v...)
+	}
+	return copied
 }
 
 type standaloneBillingApp struct {
@@ -936,6 +984,323 @@ func TestDevBillingProviderSwitchAndRollbackOnNilQueueMultiDB(t *testing.T) {
 		}
 		if limit, err := env.plug.SeatLimit(ctx, "ws-alpha"); err != nil || limit != billing.DefaultProSeats {
 			t.Fatalf("%s: dev checkout SeatLimit = (%d, %v), want 25", dialect, limit, err)
+		}
+
+		// Active DevBillingProvider workspace MUST still support instant plan switching to Team (not routed to portal).
+		upgradeForm := url.Values{"_csrfToken": {csrf}, "plan": {billing.PlanTeam}}
+		upReq, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/w/alpha/billing/checkout", strings.NewReader(upgradeForm.Encode()))
+		upReq.Header.Set("X-Test-User", "user-alice")
+		upReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		upResp, err := cl.Do(upReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = upResp.Body.Close()
+		if upResp.StatusCode != http.StatusFound || !strings.Contains(upResp.Header.Get("Location"), "checkout=success") {
+			t.Fatalf("%s: dev active upgrade = (%d, Location=%q), want 302 to checkout=success", dialect, upResp.StatusCode, upResp.Header.Get("Location"))
+		}
+		if limit, err := env.plug.SeatLimit(ctx, "ws-alpha"); err != nil || limit != billing.DefaultTeamSeats {
+			t.Fatalf("%s: dev upgrade SeatLimit = (%d, %v), want 100", dialect, limit, err)
+		}
+	})
+}
+
+func TestBillingReconciliationAndPortalRegressionMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		mock := newMockStripeServer(t)
+		const webhookSecret = "whsec_fable_regression_secret"
+		env := setupStandaloneBillingEnv(t, dsn, func(cfg *billing.Config, _ *billingTestEnv) {
+			cfg.StripeSecretKey = "sk_test_fable_reg"
+			cfg.StripeWebhookSecret = webhookSecret
+			cfg.StripeAPIBaseURL = mock.srv.URL
+			cfg.StripePriceIDs = map[string]string{
+				billing.PlanPro:  "price_pro_test",
+				billing.PlanTeam: "price_team_test",
+			}
+		})
+		ctx := context.Background()
+		now := time.Unix(env.now.Load(), 0).UTC()
+
+		postSignedWebhook := func(raw []byte) {
+			t.Helper()
+			req, err := http.NewRequest(http.MethodPost, env.srv.URL+billing.WebhookPath, bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Stripe-Signature", billing.SignWebhookPayload(webhookSecret, raw, now))
+			resp, err := env.srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("%s: POST webhook: %v", dialect, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: POST webhook status = %d, body = %s", dialect, resp.StatusCode, string(body))
+			}
+		}
+
+		// Scenario 3: Active Stripe Pro workspace (sub_pro, cus_A) posting to
+		// POST /w/{slug}/billing/checkout is routed to Billing Portal, NOT a duplicate Checkout session.
+		if _, err := env.plug.Store().UpsertSubscription(ctx, &billing.Subscription{
+			WorkspaceID:            "ws-alpha",
+			Provider:               billing.ProviderStripe,
+			ProviderCustomerID:     "cus_A",
+			ProviderSubscriptionID: "sub_pro",
+			PlanCode:               billing.PlanPro,
+			Status:                 billing.StatusActive,
+		}); err != nil {
+			t.Fatalf("%s: seed sub_pro: %v", dialect, err)
+		}
+
+		jar, _ := cookiejar.New(nil)
+		alice := &http.Client{
+			Jar: jar,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		getReq, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/w/alpha/billing", nil)
+		getReq.Header.Set("X-Test-User", "user-alice")
+		getResp, err := alice.Do(getReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		htmlBytes, _ := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		csrf := extractBillingCSRF(t, string(htmlBytes))
+
+		postCheckout := func(plan string, htmx bool) *http.Response {
+			form := url.Values{"_csrfToken": {csrf}, "plan": {plan}}
+			req, reqErr := http.NewRequest(http.MethodPost, env.srv.URL+"/w/alpha/billing/checkout", strings.NewReader(form.Encode()))
+			if reqErr != nil {
+				t.Fatal(reqErr)
+			}
+			req.Header.Set("X-Test-User", "user-alice")
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if htmx {
+				req.Header.Set("HX-Request", "true")
+			}
+			resp, doErr := alice.Do(req)
+			if doErr != nil {
+				t.Fatalf("%s: POST checkout: %v", dialect, doErr)
+			}
+			_ = resp.Body.Close()
+			return resp
+		}
+
+		portalRedirect := postCheckout(billing.PlanTeam, false)
+		if portalRedirect.StatusCode != http.StatusFound || portalRedirect.Header.Get("Location") != "https://billing.stripe.com/p/session/bps_test_123" {
+			t.Fatalf("%s: active Stripe checkout = (%d, Location=%q), want 302 to billing portal", dialect, portalRedirect.StatusCode, portalRedirect.Header.Get("Location"))
+		}
+		hxPortal := postCheckout(billing.PlanTeam, true)
+		if hxPortal.StatusCode != http.StatusOK || hxPortal.Header.Get("HX-Redirect") != "https://billing.stripe.com/p/session/bps_test_123" {
+			t.Fatalf("%s: HTMX active Stripe checkout = (%d, HX-Redirect=%q), want 200 to billing portal", dialect, hxPortal.StatusCode, hxPortal.Header.Get("HX-Redirect"))
+		}
+		chkCalls, portalCalls, _ := mock.counts()
+		if chkCalls != 0 || portalCalls != 2 {
+			t.Fatalf("%s: expected checkoutCalls=0 portalCalls=2, got (%d, %d)", dialect, chkCalls, portalCalls)
+		}
+		if gotCust := mock.lastFormValues().Get("customer"); gotCust != "cus_A" {
+			t.Fatalf("%s: portal customer = %q, want cus_A", dialect, gotCust)
+		}
+
+		// Also verify trialing Stripe workspace routes to Billing Portal.
+		if _, err := env.plug.Store().UpsertSubscription(ctx, &billing.Subscription{
+			WorkspaceID:            "ws-alpha",
+			Provider:               billing.ProviderStripe,
+			ProviderCustomerID:     "cus_A",
+			ProviderSubscriptionID: "sub_pro",
+			PlanCode:               billing.PlanPro,
+			Status:                 billing.StatusTrialing,
+		}); err != nil {
+			t.Fatalf("%s: seed trialing sub_pro: %v", dialect, err)
+		}
+		trialPortal := postCheckout(billing.PlanTeam, false)
+		if trialPortal.StatusCode != http.StatusFound || trialPortal.Header.Get("Location") != "https://billing.stripe.com/p/session/bps_test_123" {
+			t.Fatalf("%s: trialing Stripe checkout = (%d, Location=%q), want 302 to billing portal", dialect, trialPortal.StatusCode, trialPortal.Header.Get("Location"))
+		}
+		chkCalls, portalCalls, _ = mock.counts()
+		if chkCalls != 0 || portalCalls != 3 {
+			t.Fatalf("%s: trialing expected checkoutCalls=0 portalCalls=3, got (%d, %d)", dialect, chkCalls, portalCalls)
+		}
+
+		// Scenario 1: Active Team workspace (sub_new, cus_A) receives
+		// customer.subscription.deleted for sub_old -> stays active Team (100 seats), event marked processed.
+		if _, err := env.plug.Store().UpsertSubscription(ctx, &billing.Subscription{
+			WorkspaceID:            "ws-alpha",
+			Provider:               billing.ProviderStripe,
+			ProviderCustomerID:     "cus_A",
+			ProviderSubscriptionID: "sub_new",
+			PlanCode:               billing.PlanTeam,
+			Status:                 billing.StatusActive,
+		}); err != nil {
+			t.Fatalf("%s: seed sub_new team: %v", dialect, err)
+		}
+		mock.setSubscriptionForID(billing.ProviderSubscription{
+			ID:          "sub_new",
+			CustomerID:  "cus_A",
+			WorkspaceID: "ws-alpha",
+			PlanCode:    billing.PlanTeam,
+			PriceID:     "price_team_test",
+			Status:      billing.StatusActive,
+		})
+		mock.setSubscriptionForID(billing.ProviderSubscription{
+			ID:          "sub_old",
+			CustomerID:  "cus_A",
+			WorkspaceID: "ws-alpha",
+			PlanCode:    billing.PlanPro,
+			PriceID:     "price_pro_test",
+			Status:      billing.StatusCanceled,
+		})
+
+		postSignedWebhook([]byte(`{"id":"evt_del_sub_old","type":"customer.subscription.deleted","data":{"object":{"id":"sub_old","object":"subscription","customer":"cus_A","status":"canceled","metadata":{"workspace_id":"ws-alpha","plan_code":"pro"}}}}`))
+		if processed, err := jobs.RunAllPending(ctx, env.conn, env.reg); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending sub_old deleted = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+		if plan, err := env.plug.Plan(ctx, "ws-alpha"); err != nil || plan != billing.PlanTeam {
+			t.Fatalf("%s: Plan after sub_old deletion = (%q, %v), want team", dialect, plan, err)
+		}
+		if limit, err := env.plug.SeatLimit(ctx, "ws-alpha"); err != nil || limit != billing.DefaultTeamSeats {
+			t.Fatalf("%s: SeatLimit after sub_old deletion = (%d, %v), want 100", dialect, limit, err)
+		}
+		if sub, err := env.plug.Store().FindSubscription(ctx, "ws-alpha"); err != nil || sub == nil || sub.ProviderSubscriptionID != "sub_new" || sub.Status != billing.StatusActive {
+			t.Fatalf("%s: subscription after sub_old deletion = (%+v, %v), want sub_new active", dialect, sub, err)
+		}
+		if ev, err := env.plug.Store().FindBillingEventByEventID(ctx, "evt_del_sub_old"); err != nil || ev == nil || ev.ProcessedAt == nil {
+			t.Fatalf("%s: evt_del_sub_old should be marked processed, got (%+v, %v)", dialect, ev, err)
+		}
+
+		// Scenario 2: Workspace (cus_A) receives webhook/subscription with metadata
+		// naming ws-alpha but cus_B -> ignored/rejected, cus_A and plan unchanged, event marked processed.
+		mock.setSubscriptionForID(billing.ProviderSubscription{
+			ID:          "sub_cus_b",
+			CustomerID:  "cus_B",
+			WorkspaceID: "ws-alpha",
+			PlanCode:    billing.PlanPro,
+			PriceID:     "price_pro_test",
+			Status:      billing.StatusCanceled,
+		})
+		postSignedWebhook([]byte(`{"id":"evt_cross_cus_b","type":"customer.subscription.updated","data":{"object":{"id":"sub_cus_b","object":"subscription","customer":"cus_B","status":"canceled","metadata":{"workspace_id":"ws-alpha","plan_code":"pro"}}}}`))
+		if processed, err := jobs.RunAllPending(ctx, env.conn, env.reg); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending cross customer = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+		if plan, err := env.plug.Plan(ctx, "ws-alpha"); err != nil || plan != billing.PlanTeam {
+			t.Fatalf("%s: Plan after cus_B webhook = (%q, %v), want team", dialect, plan, err)
+		}
+		if limit, err := env.plug.SeatLimit(ctx, "ws-alpha"); err != nil || limit != billing.DefaultTeamSeats {
+			t.Fatalf("%s: SeatLimit after cus_B webhook = (%d, %v), want 100", dialect, limit, err)
+		}
+		if sub, err := env.plug.Store().FindSubscription(ctx, "ws-alpha"); err != nil || sub == nil || sub.ProviderCustomerID != "cus_A" || sub.ProviderSubscriptionID != "sub_new" || sub.PlanCode != billing.PlanTeam {
+			t.Fatalf("%s: subscription after cus_B webhook = (%+v, %v), want cus_A/sub_new/team", dialect, sub, err)
+		}
+		if ev, err := env.plug.Store().FindBillingEventByEventID(ctx, "evt_cross_cus_b"); err != nil || ev == nil || ev.ProcessedAt == nil {
+			t.Fatalf("%s: evt_cross_cus_b should be marked processed, got (%+v, %v)", dialect, ev, err)
+		}
+
+		// Scenario 5: Active Team workspace receives subscription-less invoice.payment_failed ->
+		// stays active Team (100 seats), NOT downgraded to 3 seats, and FetchSubscription is not called.
+		_, _, fetchBefore := mock.counts()
+		postSignedWebhook([]byte(`{"id":"evt_oneoff_inv_fail","type":"invoice.payment_failed","data":{"object":{"id":"in_oneoff_fail_1","object":"invoice","customer":"cus_A","status":"open","metadata":{"workspace_id":"ws-alpha"}}}}`))
+		if processed, err := jobs.RunAllPending(ctx, env.conn, env.reg); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending one-off invoice.payment_failed = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+		_, _, fetchAfter := mock.counts()
+		if fetchAfter != fetchBefore {
+			t.Fatalf("%s: subscription-less invoice.payment_failed called FetchSubscription (%d -> %d)", dialect, fetchBefore, fetchAfter)
+		}
+		if plan, err := env.plug.Plan(ctx, "ws-alpha"); err != nil || plan != billing.PlanTeam {
+			t.Fatalf("%s: Plan after subscription-less invoice.payment_failed = (%q, %v), want team", dialect, plan, err)
+		}
+		if limit, err := env.plug.SeatLimit(ctx, "ws-alpha"); err != nil || limit != billing.DefaultTeamSeats {
+			t.Fatalf("%s: SeatLimit after subscription-less invoice.payment_failed = (%d, %v), want 100", dialect, limit, err)
+		}
+		if sub, err := env.plug.Store().FindSubscription(ctx, "ws-alpha"); err != nil || sub == nil || sub.Status != billing.StatusActive || sub.PlanCode != billing.PlanTeam {
+			t.Fatalf("%s: subscription after subscription-less invoice.payment_failed = (%+v, %v), want active team", dialect, sub, err)
+		}
+		if ev, err := env.plug.Store().FindBillingEventByEventID(ctx, "evt_oneoff_inv_fail"); err != nil || ev == nil || ev.ProcessedAt == nil {
+			t.Fatalf("%s: evt_oneoff_inv_fail should be marked processed, got (%+v, %v)", dialect, ev, err)
+		}
+
+		// Scenario 4: Canceled Team workspace receives subscription-less invoice.paid ->
+		// stays canceled (3 seats), NOT resurrected to 100 seats.
+		mock.setSubscriptionForID(billing.ProviderSubscription{
+			ID:          "sub_new",
+			CustomerID:  "cus_A",
+			WorkspaceID: "ws-alpha",
+			PlanCode:    billing.PlanTeam,
+			PriceID:     "price_team_test",
+			Status:      billing.StatusCanceled,
+		})
+		postSignedWebhook([]byte(`{"id":"evt_del_sub_new","type":"customer.subscription.deleted","data":{"object":{"id":"sub_new","object":"subscription","customer":"cus_A","status":"canceled","metadata":{"workspace_id":"ws-alpha","plan_code":"team"}}}}`))
+		if processed, err := jobs.RunAllPending(ctx, env.conn, env.reg); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending sub_new deleted = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+		if limit, err := env.plug.SeatLimit(ctx, "ws-alpha"); err != nil || limit != billing.DefaultFreeSeats {
+			t.Fatalf("%s: SeatLimit after sub_new cancel = (%d, %v), want 3", dialect, limit, err)
+		}
+
+		_, _, fetchBefore = mock.counts()
+		postSignedWebhook([]byte(`{"id":"evt_oneoff_inv_paid","type":"invoice.paid","data":{"object":{"id":"in_oneoff_paid_1","object":"invoice","customer":"cus_A","status":"paid","metadata":{"workspace_id":"ws-alpha"}}}}`))
+		if processed, err := jobs.RunAllPending(ctx, env.conn, env.reg); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending one-off invoice.paid = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+		_, _, fetchAfter = mock.counts()
+		if fetchAfter != fetchBefore {
+			t.Fatalf("%s: subscription-less invoice.paid called FetchSubscription (%d -> %d)", dialect, fetchBefore, fetchAfter)
+		}
+		if plan, err := env.plug.Plan(ctx, "ws-alpha"); err != nil || plan != billing.PlanFree {
+			t.Fatalf("%s: Plan after subscription-less invoice.paid = (%q, %v), want free", dialect, plan, err)
+		}
+		if limit, err := env.plug.SeatLimit(ctx, "ws-alpha"); err != nil || limit != billing.DefaultFreeSeats {
+			t.Fatalf("%s: SeatLimit after subscription-less invoice.paid = (%d, %v), want 3", dialect, limit, err)
+		}
+		if sub, err := env.plug.Store().FindSubscription(ctx, "ws-alpha"); err != nil || sub == nil || sub.Status != billing.StatusCanceled || sub.PlanCode != billing.PlanTeam {
+			t.Fatalf("%s: subscription after subscription-less invoice.paid = (%+v, %v), want canceled team", dialect, sub, err)
+		}
+		if ev, err := env.plug.Store().FindBillingEventByEventID(ctx, "evt_oneoff_inv_paid"); err != nil || ev == nil || ev.ProcessedAt == nil {
+			t.Fatalf("%s: evt_oneoff_inv_paid should be marked processed, got (%+v, %v)", dialect, ev, err)
+		}
+
+		// Medium #2 transient error check: invoice.paid WITH subscription when FetchSubscription
+		// fails with 502 MUST NOT guess StatusActive from event_type; it leaves processed_at NULL
+		// for retry and only applies once authoritative FetchSubscription succeeds.
+		mock.setFailStatusCode(http.StatusBadGateway)
+		mock.setSubscriptionForID(billing.ProviderSubscription{
+			ID:          "sub_retry_team",
+			CustomerID:  "cus_A",
+			WorkspaceID: "ws-alpha",
+			PlanCode:    billing.PlanTeam,
+			PriceID:     "price_team_test",
+			Status:      billing.StatusActive,
+		})
+		_, _, fetchBefore = mock.counts()
+		postSignedWebhook([]byte(`{"id":"evt_inv_paid_with_sub_retry","type":"invoice.paid","data":{"object":{"id":"in_sub_1","object":"invoice","customer":"cus_A","subscription":"sub_retry_team","status":"paid","metadata":{"workspace_id":"ws-alpha"}}}}`))
+		if processed, err := jobs.RunAllPending(ctx, env.conn, env.reg); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending retryable attempt = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+		_, _, fetchAfter = mock.counts()
+		if fetchAfter != fetchBefore+1 {
+			t.Fatalf("%s: expected FetchSubscription attempted on invoice.paid with subscription (%d -> %d)", dialect, fetchBefore, fetchAfter)
+		}
+		if limit, err := env.plug.SeatLimit(ctx, "ws-alpha"); err != nil || limit != billing.DefaultFreeSeats {
+			t.Fatalf("%s: failed FetchSubscription must NOT synthesize active status; SeatLimit = (%d, %v), want 3", dialect, limit, err)
+		}
+		if ev, err := env.plug.Store().FindBillingEventByEventID(ctx, "evt_inv_paid_with_sub_retry"); err != nil || ev == nil || ev.ProcessedAt != nil {
+			t.Fatalf("%s: evt_inv_paid_with_sub_retry processed_at must remain nil for retry, got (%+v, %v)", dialect, ev, err)
+		}
+
+		// Stripe recovers -> retry applies authoritative subscription (Team, 100 seats).
+		mock.setFailStatusCode(0)
+		futureNow := time.Now().UTC().Add(1 * time.Hour)
+		if processed, err := jobs.RunAllPending(ctx, env.conn, env.reg, jobs.WithWorkerClock(func() time.Time { return futureNow })); err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending recovered retry = (%d, %v), want (1, nil)", dialect, processed, err)
+		}
+		if limit, err := env.plug.SeatLimit(ctx, "ws-alpha"); err != nil || limit != billing.DefaultTeamSeats {
+			t.Fatalf("%s: SeatLimit after authoritative retry = (%d, %v), want 100", dialect, limit, err)
+		}
+		if ev, err := env.plug.Store().FindBillingEventByEventID(ctx, "evt_inv_paid_with_sub_retry"); err != nil || ev == nil || ev.ProcessedAt == nil {
+			t.Fatalf("%s: evt_inv_paid_with_sub_retry should be marked processed after retry, got (%+v, %v)", dialect, ev, err)
 		}
 	})
 }

@@ -482,17 +482,8 @@ func applyStripeObjectToWebhookEvent(ev *WebhookEvent, eventType string, obj *st
 		t := time.Unix(obj.CurrentPeriodEnd, 0).UTC()
 		ev.CurrentPeriodEnd = &t
 	}
-	if ev.Status == "" {
-		switch {
-		case isSubscriptionObj && obj.Status != "":
-			ev.Status = NormalizeStatus(obj.Status)
-		case eventType == "checkout.session.completed" && (obj.PaymentStatus == "paid" || obj.Status == "complete"):
-			ev.Status = StatusActive
-		case eventType == "invoice.payment_failed":
-			ev.Status = StatusPastDue
-		case eventType == "invoice.paid" || eventType == "invoice.payment_succeeded":
-			ev.Status = StatusActive
-		}
+	if ev.Status == "" && isSubscriptionObj && obj.Status != "" {
+		ev.Status = NormalizeStatus(obj.Status)
 	}
 }
 

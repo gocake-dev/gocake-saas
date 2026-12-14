@@ -354,46 +354,17 @@ func (p *Plugin) processWebhookJob(ctx context.Context, payload WebhookProcessPa
 		parsedEv.WorkspaceID = strings.TrimSpace(evRow.WorkspaceID)
 	}
 
-	var (
-		authSub    ProviderSubscription
-		hasAuthSub bool
-	)
 	subID := strings.TrimSpace(parsedEv.ProviderSubscriptionID)
-	if subID != "" {
-		fetched, fetchErr := p.provider.FetchSubscription(ctx, subID)
-		if fetchErr != nil {
-			if p.provider.Name() == ProviderDev && errors.Is(fetchErr, ErrSubscriptionNotFound) &&
-				(parsedEv.PlanCode != "" || parsedEv.Status != "") {
-				authSub = ProviderSubscription{
-					ID:               subID,
-					CustomerID:       parsedEv.ProviderCustomerID,
-					WorkspaceID:      parsedEv.WorkspaceID,
-					PlanCode:         parsedEv.PlanCode,
-					PriceID:          parsedEv.PriceID,
-					Status:           parsedEv.Status,
-					CurrentPeriodEnd: parsedEv.CurrentPeriodEnd,
-				}
-				hasAuthSub = true
-			} else {
-				return fetchErr
-			}
-		} else {
-			authSub = fetched
-			hasAuthSub = true
-		}
+	if subID == "" {
+		// Events without a subscription ID (e.g. one-off invoice.paid or
+		// invoice.payment_failed) have no authoritative subscription to fetch
+		// and must never synthesize or mutate subscription state.
+		return p.markWebhookEventProcessedTx(ctx, eventID, firstNonEmpty(parsedEv.WorkspaceID, evRow.WorkspaceID))
 	}
 
-	// Ignore unrelated non-subscription events once recorded cleanly.
-	if !hasAuthSub && parsedEv.PlanCode == "" && parsedEv.Status == "" {
-		conn, connErr := p.conn()
-		if connErr != nil {
-			return connErr
-		}
-		return retrySQLiteBusy(ctx, conn, func() error {
-			return p.store.withTx(ctx, conn, func(txCtx context.Context) error {
-				return p.store.MarkBillingEventProcessed(txCtx, eventID, parsedEv.WorkspaceID)
-			})
-		})
+	authSub, fetchErr := p.provider.FetchSubscription(ctx, subID)
+	if fetchErr != nil {
+		return fetchErr
 	}
 
 	wsID, err := p.resolveWebhookWorkspaceID(ctx, authSub, parsedEv, evRow)
@@ -412,10 +383,18 @@ func (p *Plugin) processWebhookJob(ctx context.Context, payload WebhookProcessPa
 	var (
 		updatedSub     *Subscription
 		appliedChanges bool
+		ignoredReason  string
+		conflictID     string
+		resolvedCustID string
+		resolvedSubID  string
 	)
 	err = retrySQLiteBusy(ctx, conn, func() error {
 		appliedChanges = false
 		updatedSub = nil
+		ignoredReason = ""
+		conflictID = ""
+		resolvedCustID = ""
+		resolvedSubID = ""
 		return p.store.withTx(ctx, conn, func(txCtx context.Context) error {
 			lockedEv, lockErr := p.store.lockBillingEventTx(txCtx, conn, eventID)
 			if lockErr != nil {
@@ -433,21 +412,33 @@ func (p *Plugin) processWebhookJob(ctx context.Context, payload WebhookProcessPa
 				return findErr
 			}
 
-			planCode := p.resolveEffectiveWebhookPlan(authSub, parsedEv, existing)
-			status := NormalizeStatus(firstNonEmpty(authSub.Status, parsedEv.Status))
 			custID := firstNonEmpty(authSub.CustomerID, parsedEv.ProviderCustomerID)
+			resolvedSubID = firstNonEmpty(authSub.ID, subID)
+			resolvedCustID = firstNonEmpty(parsedEv.ProviderCustomerID, custID)
+
+			reason, conflict, bindErr := p.checkWebhookSubscriptionBinding(
+				txCtx, wsID, existing, custID, parsedEv.ProviderCustomerID, resolvedSubID,
+			)
+			if bindErr != nil {
+				return bindErr
+			}
+			if reason != "" {
+				ignoredReason = reason
+				conflictID = conflict
+				return p.store.MarkBillingEventProcessed(txCtx, eventID, "")
+			}
+
 			if custID == "" && existing != nil {
 				custID = existing.ProviderCustomerID
 			}
-			resolvedSubID := firstNonEmpty(authSub.ID, subID)
 			if resolvedSubID == "" && existing != nil {
 				resolvedSubID = existing.ProviderSubscriptionID
 			}
+
+			planCode := p.resolveEffectiveWebhookPlan(authSub, existing)
+			status := NormalizeStatus(authSub.Status)
 			periodEnd := authSub.CurrentPeriodEnd
-			if periodEnd == nil {
-				periodEnd = parsedEv.CurrentPeriodEnd
-			}
-			if periodEnd == nil && existing != nil {
+			if periodEnd == nil && existing != nil && existing.ProviderSubscriptionID == resolvedSubID {
 				periodEnd = existing.CurrentPeriodEnd
 			}
 
@@ -476,6 +467,21 @@ func (p *Plugin) processWebhookJob(ctx context.Context, payload WebhookProcessPa
 		return err
 	}
 
+	if ignoredReason != "" {
+		p.logger.WarnContext(
+			ctx,
+			"billing: ignored webhook event due to subscription/customer binding mismatch",
+			"reason", ignoredReason,
+			"event_id", evRow.EventID,
+			"event_type", evRow.EventType,
+			"workspace_id", wsID,
+			"conflict_id", conflictID,
+			"incoming_customer_id", resolvedCustID,
+			"incoming_subscription_id", resolvedSubID,
+		)
+		return nil
+	}
+
 	if appliedChanges && updatedSub != nil {
 		p.emitAudit(ctx, wsID, "", "billing.subscription_updated", "subscription:"+wsID, map[string]any{
 			"plan_code":  updatedSub.PlanCode,
@@ -486,6 +492,64 @@ func (p *Plugin) processWebhookJob(ctx context.Context, payload WebhookProcessPa
 		})
 	}
 	return nil
+}
+
+func (p *Plugin) checkWebhookSubscriptionBinding(
+	txCtx context.Context,
+	wsID string,
+	existing *Subscription,
+	custID, parsedCustID, subID string,
+) (ignoredReason, conflictID string, err error) {
+	if existing != nil {
+		existingCustID := strings.TrimSpace(existing.ProviderCustomerID)
+		if existingCustID != "" {
+			if (custID != "" && custID != existingCustID) ||
+				(parsedCustID != "" && parsedCustID != existingCustID) {
+				return "customer_mismatch", existingCustID, nil
+			}
+		}
+
+		existingSubID := strings.TrimSpace(existing.ProviderSubscriptionID)
+		if existingSubID != "" &&
+			existing.IsActivePlan() &&
+			subID != "" &&
+			subID != existingSubID {
+			return "active_subscription_mismatch", existingSubID, nil
+		}
+	}
+
+	if subID != "" {
+		boundSub, findErr := p.store.FindSubscriptionByProviderSubID(txCtx, subID)
+		if findErr != nil {
+			return "", "", findErr
+		}
+		if boundSub != nil && strings.TrimSpace(boundSub.WorkspaceID) != wsID {
+			return "subscription_owned_by_other_workspace", strings.TrimSpace(boundSub.WorkspaceID), nil
+		}
+	}
+	return "", "", nil
+}
+
+func (p *Plugin) markWebhookEventProcessedTx(ctx context.Context, eventID, workspaceID string) error {
+	conn, err := p.conn()
+	if err != nil {
+		return err
+	}
+	return retrySQLiteBusy(ctx, conn, func() error {
+		return p.store.withTx(ctx, conn, func(txCtx context.Context) error {
+			lockedEv, lockErr := p.store.lockBillingEventTx(txCtx, conn, eventID)
+			if lockErr != nil {
+				return lockErr
+			}
+			if lockedEv == nil {
+				return jobs.Discard(ErrBillingEventNotFound)
+			}
+			if lockedEv.ProcessedAt != nil {
+				return nil
+			}
+			return p.store.MarkBillingEventProcessed(txCtx, eventID, workspaceID)
+		})
+	})
 }
 
 func (p *Plugin) resolveWebhookWorkspaceID(
@@ -520,19 +584,13 @@ func (p *Plugin) resolveWebhookWorkspaceID(
 
 func (p *Plugin) resolveEffectiveWebhookPlan(
 	authSub ProviderSubscription,
-	parsedEv WebhookEvent,
 	existing *Subscription,
 ) string {
-	candidates := []string{
-		authSub.PlanCode,
-		parsedEv.PlanCode,
-	}
+	candidates := make([]string, 0, 3)
 	if def, ok := p.catalog.PlanByPriceID(authSub.PriceID); ok {
-		candidates = append([]string{def.Code}, candidates...)
-	}
-	if def, ok := p.catalog.PlanByPriceID(parsedEv.PriceID); ok {
 		candidates = append(candidates, def.Code)
 	}
+	candidates = append(candidates, authSub.PlanCode)
 	if existing != nil {
 		candidates = append(candidates, existing.PlanCode)
 	}
