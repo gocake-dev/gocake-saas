@@ -1,0 +1,18 @@
+{{assign "title" "Dashboard"}}
+<section class="hero">
+  <div class="actions">
+    {{ if .verified }}
+      <span class="badge badge-success">Verified</span>
+    {{ else }}
+      <span class="badge badge-warning">Unverified</span>
+    {{ end }}
+  </div>
+  <h1>Welcome, {{ .user.Name }}</h1>
+  <p>Signed in as <strong>{{ .user.Email }}</strong>.</p>
+  <div class="actions">
+    {{ if not .verified }}
+      {{ (form).PostButton "Resend verification email" "/auth/resend-verification" "class" "btn btn-primary" }}
+    {{ end }}
+    {{ (form).PostButton "Sign out" "/auth/logout" "class" "btn btn-danger" }}
+  </div>
+</section>

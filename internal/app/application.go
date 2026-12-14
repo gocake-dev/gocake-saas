@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gocake-dev/gocake/authentication"
 	"github.com/gocake-dev/gocake/cakeerror"
 	"github.com/gocake-dev/gocake/cakehttp"
 	"github.com/gocake-dev/gocake/command"
@@ -29,6 +30,7 @@ import (
 	"github.com/gocake-dev/gocake/utility"
 	"github.com/gocake-dev/gocake/view"
 
+	"github.com/gocake-dev/gocake-saas/plugins/auth"
 	"github.com/gocake-dev/gocake-saas/templates"
 	"github.com/gocake-dev/gocake-saas/webroot"
 
@@ -139,6 +141,14 @@ func WithSessionHandler(handler cakehttp.SessionHandler) Option {
 	}
 }
 
+// WithAuthConfig overrides the default configuration passed to plugins/auth.
+func WithAuthConfig(cfg auth.Config) Option {
+	return func(a *Application) {
+		cp := cfg
+		a.authConfig = &cp
+	}
+}
+
 // Application is the GoCake SaaS HTTP & console application shell.
 type Application struct {
 	*cakehttp.BaseApplication
@@ -160,6 +170,8 @@ type Application struct {
 	fullBaseURL      string
 	configuredDB     bool
 	sessionHandler   cakehttp.SessionHandler
+	authConfig       *auth.Config
+	authPlugin       *auth.Plugin
 
 	jobRegistry  *jobs.Registry
 	jobConn      *database.Connection
@@ -192,6 +204,14 @@ var (
 	_ console.Application             = (*Application)(nil)
 	_ console.RouteCollectionProvider = (*Application)(nil)
 	_ controller.FactoryProvider      = (*Application)(nil)
+
+	_ core.Plugin               = (*auth.Plugin)(nil)
+	_ MigrationsPlugin          = (*auth.Plugin)(nil)
+	_ TemplatesPlugin           = (*auth.Plugin)(nil)
+	_ ControllersPlugin         = (*auth.Plugin)(nil)
+	_ JobsPlugin                = (*auth.Plugin)(nil)
+	_ routing.RoutesPlugin      = (*auth.Plugin)(nil)
+	_ cakehttp.MiddlewarePlugin = (*auth.Plugin)(nil)
 )
 
 // New constructs an Application with embedded assets, embedded templates,
@@ -202,6 +222,9 @@ func New(opts ...Option) (*Application, error) {
 	debug := parseEnvBool(os.Getenv("DEBUG"))
 	routes := routing.NewRouteCollection()
 	tmpl := view.NewTemplates(templates.FS, debug)
+	tmpl.AddHelper("identity", func(v *view.View) any {
+		return authentication.NewIdentityHelper(v, authentication.IdentityHelperConfig{})
+	})
 	controllers := controller.NewFactory().SetTemplates(tmpl)
 
 	app := &Application{
@@ -251,6 +274,10 @@ func New(opts ...Option) (*Application, error) {
 	app.connectBaseRoutes()
 	app.registerFrameworkMigrations()
 
+	if err := app.mountDefaultAuthPlugin(); err != nil {
+		return nil, err
+	}
+
 	for _, p := range app.pendingPlugins {
 		if err := app.AddPlugin(p); err != nil {
 			return nil, fmt.Errorf("plugin %s: %w", p.Name(), err)
@@ -260,6 +287,49 @@ func New(opts ...Option) (*Application, error) {
 
 	app.wireStaticPluginHooks()
 	return app, nil
+}
+
+func (a *Application) mountDefaultAuthPlugin() error {
+	for _, p := range a.pendingPlugins {
+		if p.Name() == auth.PluginName {
+			if ap, ok := p.(*auth.Plugin); ok {
+				a.authPlugin = ap
+				if a.sessionHandler == nil {
+					a.sessionHandler = ap.SessionHandler()
+				}
+			}
+			return nil
+		}
+	}
+
+	var cfg auth.Config
+	if a.authConfig != nil {
+		cfg = *a.authConfig
+	}
+	if cfg.FromName == "" {
+		cfg.FromName = a.appName
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = a.logger
+	}
+	if cfg.Transport == nil && cfg.TransportFunc == nil {
+		cfg.TransportFunc = a.MailerTransport
+	}
+	authPlug := auth.New(cfg)
+	a.authPlugin = authPlug
+	if err := a.AddPlugin(authPlug); err != nil {
+		return fmt.Errorf("plugin %s: %w", authPlug.Name(), err)
+	}
+	if a.sessionHandler == nil {
+		a.sessionHandler = authPlug.SessionHandler()
+	}
+	return nil
+}
+
+// Auth returns the mounted authentication plugin instance, or nil if replaced
+// by a non-*auth.Plugin plugin under the Auth name.
+func (a *Application) Auth() *auth.Plugin {
+	return a.authPlugin
 }
 
 func (a *Application) connectBaseRoutes() {
