@@ -1,11 +1,26 @@
 package app_test
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gocake-dev/gocake/command"
+	"github.com/gocake-dev/gocake/console"
+	"github.com/gocake-dev/gocake/console/consoletest"
+	"github.com/gocake-dev/gocake/controller"
+	"github.com/gocake-dev/gocake/datasource"
+	"github.com/gocake-dev/gocake/orm"
+	"github.com/gocake-dev/gocake/scaffold"
+
+	"github.com/gocake-dev/gocake-saas/internal/app"
+	"github.com/gocake-dev/gocake-saas/plugins/tenancy"
 )
 
 func repoRoot(t *testing.T) string {
@@ -147,5 +162,139 @@ func TestBoundaryScriptRejectsUnlistedJSAndGoListViolations(t *testing.T) {
 	}
 	if !strings.Contains(string(modOut), "forbidden internal import") || !strings.Contains(string(modOut), "forbidden cross-plugin dependency") {
 		t.Fatalf("expected both internal and transitive cross-plugin violations, got:\n%s", modOut)
+	}
+}
+
+type inspectScopedEntity struct {
+	orm.Entity
+	ID          string `json:"id" orm:"id"`
+	WorkspaceID string `json:"workspace_id" orm:"workspace_id"`
+	Title       string `json:"title" orm:"title"`
+}
+
+type testScopedController struct {
+	controller.BaseController
+	*scaffold.Scaffold[inspectScopedEntity]
+}
+
+type testUnscopedController struct {
+	controller.BaseController
+	*scaffold.Scaffold[inspectScopedEntity]
+}
+
+func validateNonAdminScaffolds(report command.InspectReport) error {
+	for _, ctrl := range report.Controllers {
+		if ctrl.Scaffold == nil {
+			continue
+		}
+		prefix := strings.ToLower(strings.TrimSpace(ctrl.Prefix))
+		if prefix == "admin" || strings.HasPrefix(prefix, "admin/") {
+			continue
+		}
+		if !ctrl.Scaffold.HasScopeQuery || !ctrl.Scaffold.HasAuthorize {
+			return fmt.Errorf(
+				"unscoped non-admin scaffold controller %q (hasScopeQuery=%v, hasAuthorize=%v)",
+				ctrl.Name,
+				ctrl.Scaffold.HasScopeQuery,
+				ctrl.Scaffold.HasAuthorize,
+			)
+		}
+	}
+	return nil
+}
+
+func TestNonAdminScaffoldsAreTenantScoped(t *testing.T) {
+	script := filepath.Join(repoRoot(t), "scripts", "check-boundaries.sh")
+	dbPath := filepath.Join(t.TempDir(), "inspect-scope.sqlite")
+	datasource.Drop("default")
+	t.Setenv("DATABASE_URL", "sqlite:///"+dbPath)
+	t.Cleanup(func() { datasource.Drop("default") })
+
+	// 1. Inspect the production Application configuration and verify every non-admin scaffold.
+	realApp, err := app.New(
+		app.WithOptionalSecuritySalt(),
+		app.WithLogger(slog.New(slog.DiscardHandler)),
+	)
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(func() { _ = realApp.Close() })
+
+	out := consoletest.NewStubOutput()
+	errOut := consoletest.NewStubOutput()
+	code, err := console.NewCommandRunner(realApp, "cake").Run(
+		context.Background(),
+		[]string{"cake", "inspect", "--json"},
+		console.NewConsoleIo(out, errOut, nil),
+	)
+	if err != nil || code != console.CodeSuccess {
+		t.Fatalf("cake inspect --json failed: code=%d err=%v out=%s", code, err, errOut.Output())
+	}
+	var report command.InspectReport
+	if err := json.Unmarshal([]byte(out.Output()), &report); err != nil {
+		t.Fatalf("invalid inspect JSON: %v\n%s", err, out.Output())
+	}
+	if err := validateNonAdminScaffolds(report); err != nil {
+		t.Fatalf("production app violated scaffold scope gate: %v", err)
+	}
+
+	// Verify both Auth and Tenancy plugins appear in inspect report.
+	pluginNames := map[string]bool{}
+	for _, p := range report.Plugins {
+		pluginNames[p.Name] = true
+	}
+	if !pluginNames["Auth"] || !pluginNames["Tenancy"] {
+		t.Fatalf("expected Auth and Tenancy in inspect plugins, got %+v", report.Plugins)
+	}
+
+	// 2. Verify tenancy.Scoped passes both Go and shell script gates, and Admin prefix is exempt.
+	tbl := orm.NewTable[inspectScopedEntity](orm.TableConfig{
+		Alias:      "InspectItems",
+		Table:      "inspect_items",
+		Connection: "default",
+		PrimaryKey: []string{"id"},
+	})
+	scopedReport := command.InspectReport{
+		Controllers: controller.NewFactory().
+			Register("ScopedItems", func() controller.Controller {
+				return &testScopedController{Scaffold: tenancy.Scoped(tbl, "workspace_id", nil)}
+			}).
+			Register("Admin/UnscopedItems", func() controller.Controller {
+				return &testUnscopedController{Scaffold: scaffold.New(tbl)}
+			}).
+			Inspect(),
+	}
+	if err := validateNonAdminScaffolds(scopedReport); err != nil {
+		t.Fatalf("expected scoped non-admin + admin scaffold to pass: %v", err)
+	}
+	scopedRaw, err := json.Marshal(scopedReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passCmd := exec.Command(script, "--check-scaffolds")
+	passCmd.Stdin = strings.NewReader(string(scopedRaw))
+	if passOut, err := passCmd.CombinedOutput(); err != nil {
+		t.Fatalf("check-boundaries --check-scaffolds rejected valid report: %v\n%s", err, passOut)
+	}
+
+	// 3. Verify an unscoped non-admin scaffold is caught by BOTH Go and shell script gates.
+	unscopedReport := command.InspectReport{
+		Controllers: controller.NewFactory().
+			Register("UnsafeItems", func() controller.Controller {
+				return &testUnscopedController{Scaffold: scaffold.New(tbl)}
+			}).
+			Inspect(),
+	}
+	if err := validateNonAdminScaffolds(unscopedReport); err == nil || !strings.Contains(err.Error(), "UnsafeItems") {
+		t.Fatalf("expected validateNonAdminScaffolds to reject UnsafeItems, got %v", err)
+	}
+	unscopedRaw, err := json.Marshal(unscopedReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failCmd := exec.Command(script, "--check-scaffolds")
+	failCmd.Stdin = strings.NewReader(string(unscopedRaw))
+	if failOut, err := failCmd.CombinedOutput(); err == nil || !strings.Contains(string(failOut), "UnsafeItems") {
+		t.Fatalf("expected check-boundaries --check-scaffolds to reject UnsafeItems, err=%v out=%s", err, failOut)
 	}
 }

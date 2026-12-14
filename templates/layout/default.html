@@ -22,6 +22,7 @@
           <li><a class="nav-link" href="/readyz">Readiness</a></li>
           {{ if (identity).IsLoggedIn }}
             <li><a class="nav-link" href="/dashboard">Dashboard</a></li>
+            <li><a class="nav-link" href="/workspaces">Workspaces</a></li>
             <li>{{ (form).PostButton "Sign out" "/auth/logout" "class" "btn btn-sm" "form.class" "nav-logout-form" }}</li>
           {{ else }}
             <li><a class="nav-link" href="/auth/login">Sign in</a></li>

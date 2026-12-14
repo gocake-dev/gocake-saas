@@ -1,0 +1,36 @@
+{{assign "title" "Accept workspace invitation"}}
+<section class="auth-shell">
+  <div class="card auth-card">
+    <h1>Workspace invitation</h1>
+    {{ if .signedIn }}
+      {{ if .token }}
+        <p class="auth-subtitle">Confirm below to accept your workspace invitation with your verified account email.</p>
+      {{ else }}
+        <p class="auth-subtitle">Paste your workspace invitation token below to join.</p>
+      {{ end }}
+
+      <form method="post" action="/invites/accept" accept-charset="utf-8">
+        <input type="hidden" name="_csrfToken" value="{{ .csrfToken }}">
+        {{ if .token }}
+          <input type="hidden" name="token" value="{{ .token }}">
+        {{ else }}
+          <div class="input">
+            <label class="form-label" for="invite-token">Invitation token</label>
+            <input id="invite-token" type="text" name="token" required autocomplete="off">
+          </div>
+        {{ end }}
+
+        <div class="actions">
+          <button class="btn btn-primary" type="submit">Accept invitation</button>
+          <a class="btn" href="/workspaces">Back to workspaces</a>
+        </div>
+      </form>
+    {{ else }}
+      <p class="auth-subtitle">Sign in with the invited email address to review and accept this invitation.</p>
+      <div class="actions">
+        <a class="btn btn-primary" href="{{ .loginURL }}">Sign in to accept</a>
+        <a class="btn" href="/auth/register">Create account</a>
+      </div>
+    {{ end }}
+  </div>
+</section>

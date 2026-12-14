@@ -1,0 +1,127 @@
+{{assign "title" "Workspace members"}}
+<section class="hero">
+  <div class="actions">
+    <span class="badge badge-accent">{{ .membership.Role }}</span>
+    <details class="dropdown">
+      <summary>Switch workspace ({{ .workspace.Name }})</summary>
+      <div class="dropdown-menu">
+        {{ range .workspaces }}
+          <a class="dropdown-item" href="/w/{{ .Workspace.Slug }}/members">{{ .Workspace.Name }} ({{ .Role }})</a>
+        {{ end }}
+        <a class="dropdown-item" href="/workspaces">Manage all workspaces</a>
+      </div>
+    </details>
+  </div>
+  <h1>Members of {{ .workspace.Name }}</h1>
+  <p>Manage team access and pending invitations for <code>/w/{{ .workspace.Slug }}</code>.</p>
+  <div class="actions">
+    <a class="btn" href="/w/{{ .workspace.Slug }}">Back to workspace</a>
+  </div>
+</section>
+
+<section class="card" aria-label="Workspace members">
+  <h2>Active members</h2>
+  <div class="table-responsive">
+    <table>
+      <thead>
+        <tr>
+          <th>Member</th>
+          <th>Role</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{ $wsSlug := .workspace.Slug }}
+        {{ $actorRole := .membership.Role }}
+        {{ $actorUserID := .membership.UserID }}
+        {{ $canChangeRoles := .canChangeRoles }}
+        {{ $allRoles := .allRoles }}
+        {{ $csrf := .csrfToken }}
+        {{ range .members }}
+          {{ $m := .Membership }}
+          <tr>
+            <td>{{ .Email }}</td>
+            <td><span class="badge">{{ $m.Role }}</span></td>
+            <td>
+              <div class="actions">
+                {{ if $canChangeRoles }}
+                  <form method="post" action="/w/{{ $wsSlug }}/members/{{ $m.ID }}/role" accept-charset="utf-8" class="nav-logout-form">
+                    <input type="hidden" name="_csrfToken" value="{{ $csrf }}">
+                    <select name="role" aria-label="Role for {{ .Email }}">
+                      {{ range $allRoles }}
+                        <option value="{{ . }}"{{ if eq . $m.Role }} selected{{ end }}>{{ . }}</option>
+                      {{ end }}
+                    </select>
+                    <button class="btn btn-sm" type="submit">Update role</button>
+                  </form>
+                {{ end }}
+                {{ if or (eq $m.UserID $actorUserID) (eq $actorRole "owner") (and (eq $actorRole "admin") (eq $m.Role "member")) }}
+                  <form method="post" action="/w/{{ $wsSlug }}/members/{{ $m.ID }}/remove" accept-charset="utf-8" class="nav-logout-form">
+                    <input type="hidden" name="_csrfToken" value="{{ $csrf }}">
+                    <button class="btn btn-sm btn-danger" type="submit">{{ if eq $m.UserID $actorUserID }}Leave{{ else }}Remove{{ end }}</button>
+                  </form>
+                {{ end }}
+              </div>
+            </td>
+          </tr>
+        {{ end }}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{{ if .canInvite }}
+  <section class="grid" aria-label="Invitations">
+    <article class="card">
+      <h2>Invite a member</h2>
+      <form method="post" action="/w/{{ .workspace.Slug }}/invites" accept-charset="utf-8">
+        <input type="hidden" name="_csrfToken" value="{{ .csrfToken }}">
+
+        <div class="input">
+          <label class="form-label" for="invite-email">Email address</label>
+          <input id="invite-email" type="email" name="email" value="{{ .inviteEmail }}" required placeholder="teammate@example.com">
+        </div>
+
+        <div class="input">
+          <label class="form-label" for="invite-role">Role</label>
+          <select id="invite-role" name="role">
+            {{ $selectedRole := .inviteRole }}
+            {{ range .assignableRoles }}
+              <option value="{{ . }}"{{ if eq . $selectedRole }} selected{{ end }}>{{ . }}</option>
+            {{ end }}
+          </select>
+        </div>
+
+        <button class="btn btn-primary" type="submit">Send invitation</button>
+      </form>
+    </article>
+
+    <article class="card">
+      <h2>Pending invitations</h2>
+      {{ if .invites }}
+        <div class="table-responsive">
+          <table>
+            <thead>
+              <tr>
+                <th>Email</th>
+                <th>Role</th>
+                <th>Expires</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{ range .invites }}
+                <tr>
+                  <td>{{ .Email }}</td>
+                  <td><span class="badge">{{ .Role }}</span></td>
+                  <td>{{ .ExpiresAt.Format "2006-01-02 15:04" }} UTC</td>
+                </tr>
+              {{ end }}
+            </tbody>
+          </table>
+        </div>
+      {{ else }}
+        <p>No pending invitations.</p>
+      {{ end }}
+    </article>
+  </section>
+{{ end }}

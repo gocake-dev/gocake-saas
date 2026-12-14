@@ -31,6 +31,7 @@ import (
 	"github.com/gocake-dev/gocake/view"
 
 	"github.com/gocake-dev/gocake-saas/plugins/auth"
+	"github.com/gocake-dev/gocake-saas/plugins/tenancy"
 	"github.com/gocake-dev/gocake-saas/templates"
 	"github.com/gocake-dev/gocake-saas/webroot"
 
@@ -149,6 +150,14 @@ func WithAuthConfig(cfg auth.Config) Option {
 	}
 }
 
+// WithTenancyConfig overrides the default configuration passed to plugins/tenancy.
+func WithTenancyConfig(cfg tenancy.Config) Option {
+	return func(a *Application) {
+		cp := cfg
+		a.tenancyConfig = &cp
+	}
+}
+
 // Application is the GoCake SaaS HTTP & console application shell.
 type Application struct {
 	*cakehttp.BaseApplication
@@ -172,6 +181,8 @@ type Application struct {
 	sessionHandler   cakehttp.SessionHandler
 	authConfig       *auth.Config
 	authPlugin       *auth.Plugin
+	tenancyConfig    *tenancy.Config
+	tenancyPlugin    *tenancy.Plugin
 
 	jobRegistry  *jobs.Registry
 	jobConn      *database.Connection
@@ -212,6 +223,15 @@ var (
 	_ JobsPlugin                = (*auth.Plugin)(nil)
 	_ routing.RoutesPlugin      = (*auth.Plugin)(nil)
 	_ cakehttp.MiddlewarePlugin = (*auth.Plugin)(nil)
+
+	_ core.Plugin               = (*tenancy.Plugin)(nil)
+	_ MigrationsPlugin          = (*tenancy.Plugin)(nil)
+	_ TemplatesPlugin           = (*tenancy.Plugin)(nil)
+	_ ControllersPlugin         = (*tenancy.Plugin)(nil)
+	_ JobsPlugin                = (*tenancy.Plugin)(nil)
+	_ routing.RoutesPlugin      = (*tenancy.Plugin)(nil)
+	_ cakehttp.MiddlewarePlugin = (*tenancy.Plugin)(nil)
+	_ tenancy.UserDirectory     = (*auth.Plugin)(nil)
 )
 
 // New constructs an Application with embedded assets, embedded templates,
@@ -277,8 +297,14 @@ func New(opts ...Option) (*Application, error) {
 	if err := app.mountDefaultAuthPlugin(); err != nil {
 		return nil, err
 	}
+	if err := app.mountDefaultTenancyPlugin(); err != nil {
+		return nil, err
+	}
 
 	for _, p := range app.pendingPlugins {
+		if p.Name() == auth.PluginName || p.Name() == tenancy.PluginName {
+			continue
+		}
 		if err := app.AddPlugin(p); err != nil {
 			return nil, fmt.Errorf("plugin %s: %w", p.Name(), err)
 		}
@@ -297,6 +323,9 @@ func (a *Application) mountDefaultAuthPlugin() error {
 				if a.sessionHandler == nil {
 					a.sessionHandler = ap.SessionHandler()
 				}
+			}
+			if err := a.AddPlugin(p); err != nil {
+				return fmt.Errorf("plugin %s: %w", p.Name(), err)
 			}
 			return nil
 		}
@@ -326,10 +355,62 @@ func (a *Application) mountDefaultAuthPlugin() error {
 	return nil
 }
 
+func (a *Application) mountDefaultTenancyPlugin() error {
+	for _, p := range a.pendingPlugins {
+		if p.Name() == tenancy.PluginName {
+			if tp, ok := p.(*tenancy.Plugin); ok {
+				a.tenancyPlugin = tp
+			}
+			if err := a.AddPlugin(p); err != nil {
+				return fmt.Errorf("plugin %s: %w", p.Name(), err)
+			}
+			return nil
+		}
+	}
+
+	var cfg tenancy.Config
+	if a.tenancyConfig != nil {
+		cfg = *a.tenancyConfig
+	}
+	if cfg.FromName == "" {
+		cfg.FromName = a.appName
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = a.logger
+	}
+	if cfg.CurrentUserID == nil {
+		cfg.CurrentUserID = auth.CurrentUserID
+	}
+	if cfg.CurrentUserIDFromRequest == nil {
+		cfg.CurrentUserIDFromRequest = auth.CurrentUserIDFromRequest
+	}
+	if cfg.Users == nil && a.authPlugin != nil {
+		cfg.Users = a.authPlugin
+	}
+	if cfg.Transport == nil && cfg.TransportFunc == nil {
+		cfg.TransportFunc = a.MailerTransport
+	}
+	if cfg.JobQueue == nil && cfg.JobQueueFunc == nil {
+		cfg.JobQueueFunc = a.JobQueue
+	}
+	tenancyPlug := tenancy.New(cfg)
+	a.tenancyPlugin = tenancyPlug
+	if err := a.AddPlugin(tenancyPlug); err != nil {
+		return fmt.Errorf("plugin %s: %w", tenancyPlug.Name(), err)
+	}
+	return nil
+}
+
 // Auth returns the mounted authentication plugin instance, or nil if replaced
 // by a non-*auth.Plugin plugin under the Auth name.
 func (a *Application) Auth() *auth.Plugin {
 	return a.authPlugin
+}
+
+// Tenancy returns the mounted tenancy plugin instance, or nil if replaced by a
+// non-*tenancy.Plugin plugin under the Tenancy name.
+func (a *Application) Tenancy() *tenancy.Plugin {
+	return a.tenancyPlugin
 }
 
 func (a *Application) connectBaseRoutes() {
