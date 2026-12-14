@@ -552,6 +552,29 @@ func TestGitHubOAuth2PKCEEndToEnd3DB(t *testing.T) {
 			t.Fatalf("%s: unverified local account collision linked identity!", dialect)
 		}
 
+		// 4c. Security (Fable H1): brand-new email with UNVERIFIED OAuth email MUST NOT provision
+		// a local user or link a provider identity (blocks pre-hijack via password reset).
+		mock.setProfile(`{"id":9003,"login":"prehijacker","name":"Pre Hijacker"}`, `[{"email":"brandnew-victim@example.com","primary":true,"verified":false}]`)
+		preHijackBrowser := newNoRedirectClient(t)
+		cbURL4c, _ := beginAndApprove(preHijackBrowser, "")
+		cbResp4c, _ := doRequest(t, preHijackBrowser, http.MethodGet, cbURL4c, nil, "")
+		if cbResp4c.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("%s: unverified new OAuth email = %d, want 422", dialect, cbResp4c.StatusCode)
+		}
+		if cc := cbResp4c.Header.Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s: unverified new OAuth email Cache-Control = %q, want no-store", dialect, cc)
+		}
+		assertClearedCookie(t, cbResp4c, authentication.DefaultOAuth2StateCookieName)
+		if sessVal := sessionCookieValue(t, preHijackBrowser, srv.URL); sessVal != "" {
+			t.Fatalf("%s: expected NO session cookie created for unverified OAuth email, got %q", dialect, sessVal)
+		}
+		if cnt := countRows(t, ctx, conn, "SELECT COUNT(*) FROM users WHERE email = ?", "brandnew-victim@example.com"); cnt != 0 {
+			t.Fatalf("%s: unverified OAuth email must not create user row", dialect)
+		}
+		if cnt := countRows(t, ctx, conn, "SELECT COUNT(*) FROM user_identities WHERE provider_user_id = ?", "9003"); cnt != 0 {
+			t.Fatalf("%s: unverified OAuth email must not create user_identities row", dialect)
+		}
+
 		// 5. Security: tampered state parameter -> rejected cleanly without calling token endpoint.
 		tamperBrowser := newNoRedirectClient(t)
 		cbURL5, _ := beginAndApprove(tamperBrowser, "")

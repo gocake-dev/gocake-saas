@@ -8,7 +8,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/gocake-dev/gocake/authentication"
@@ -23,6 +22,11 @@ const (
 // ErrOAuthEmailRequired is returned when an OAuth2 provider profile omits a
 // valid email address required for account provisioning.
 var ErrOAuthEmailRequired = errors.New("auth: OAuth2 profile did not provide a valid email address")
+
+// ErrOAuthEmailUnverified is returned when an OAuth2 provider profile has an
+// unverified email address, which must never provision a new local account
+// (prevents pre-hijacking before the true email owner resets/claims it).
+var ErrOAuthEmailUnverified = errors.New("auth: OAuth2 provider email address must be verified")
 
 type dynamicAccountLinker struct {
 	plugin *Plugin
@@ -69,11 +73,11 @@ func (p *Plugin) accountLinker() (*authentication.SQLAccountLinker[User], error)
 			if !isValidEmailAddress(email) {
 				return nil, ErrOAuthEmailRequired
 			}
-			var verifiedAt *time.Time
-			if profile.EmailVerified {
-				now := p.now()
-				verifiedAt = &now
+			if !profile.EmailVerified {
+				return nil, ErrOAuthEmailUnverified
 			}
+			now := p.now()
+			verifiedAt := &now
 			// Sentinel non-bcrypt hash disables password login until a user sets
 			// a password via password reset while satisfying NOT NULL constraints.
 			return &User{
@@ -131,14 +135,27 @@ func buildOAuthProviders(cfg Config, baseURL string) []authentication.OAuth2Prov
 
 func resolveGitHubCredentials(cfg Config) (clientID, clientSecret string) {
 	clientID = strings.TrimSpace(cfg.GitHubClientID)
-	clientSecret = strings.TrimSpace(cfg.GitHubClientSecret)
 	if clientID == "" {
 		clientID = strings.TrimSpace(os.Getenv("GITHUB_CLIENT_ID"))
-		if clientSecret == "" {
-			clientSecret = strings.TrimSpace(os.Getenv("GITHUB_CLIENT_SECRET"))
-		}
+	}
+	clientSecret = strings.TrimSpace(cfg.GitHubClientSecret)
+	if clientSecret == "" {
+		clientSecret = strings.TrimSpace(os.Getenv("GITHUB_CLIENT_SECRET"))
 	}
 	return clientID, clientSecret
+}
+
+func (p *Plugin) deleteUserIdentities(ctx context.Context, userID string) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil
+	}
+	conn, err := p.conn()
+	if err != nil {
+		return err
+	}
+	_, err = conn.Execute(ctx, "DELETE FROM user_identities WHERE user_id = ?", userID)
+	return err
 }
 
 func resolveGitHubRedirectURL(baseURL string) string {
@@ -185,6 +202,8 @@ func oauthErrorResponse(err error) (int, string) {
 	case errors.Is(err, authentication.ErrUnverifiedEmailCollision),
 		errors.Is(err, authentication.ErrEmailCollision):
 		return http.StatusConflict, "An account with this email already exists and cannot be linked without verified email ownership."
+	case errors.Is(err, ErrOAuthEmailUnverified):
+		return http.StatusUnprocessableEntity, "Your GitHub account must have a verified email address to sign in."
 	case errors.Is(err, ErrOAuthEmailRequired):
 		return http.StatusUnprocessableEntity, "Your GitHub account must provide a valid email address to sign in."
 	case errors.Is(err, authentication.ErrOAuth2TokenExchange),

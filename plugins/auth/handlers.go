@@ -310,7 +310,15 @@ func (c *AuthController) ResetPassword(ctx context.Context) error {
 		return nil
 	}
 
-	flows, err := c.plugin.flowService()
+	store, err := c.plugin.tokenStore()
+	if err != nil {
+		return err
+	}
+	var resetUserID string
+	if tok, verr := store.Verify(ctx, authentication.TokenPurposePasswordReset, token); verr == nil && tok != nil {
+		resetUserID = tok.UserID
+	}
+	flows, err := c.plugin.flowServiceWithTokenStore(store, "")
 	if err != nil {
 		return err
 	}
@@ -329,10 +337,20 @@ func (c *AuthController) ResetPassword(ctx context.Context) error {
 		}
 	}
 
+	if resetUserID != "" {
+		if derr := c.plugin.deleteUserIdentities(ctx, resetUserID); derr != nil {
+			c.plugin.logger.Error("auth: failed to unlink OAuth identities on password reset", "user_id", resetUserID, "error", derr)
+		}
+	}
+
 	if _, err := c.auth.Logout(); err != nil {
 		return err
 	}
-	c.plugin.emitAudit(ctx, "", "auth.password_reset_completed", "password_reset", nil)
+	auditObject := "password_reset"
+	if resetUserID != "" {
+		auditObject = "user:" + resetUserID
+	}
+	c.plugin.emitAudit(WithUserID(ctx, resetUserID), resetUserID, "auth.password_reset_completed", auditObject, nil)
 	c.Flash().Success("Your password has been reset. Please sign in.")
 	return c.Redirect("/auth/login")
 }
