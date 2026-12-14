@@ -273,7 +273,6 @@ var (
 	_ cakehttp.MiddlewarePlugin = (*tenancy.Plugin)(nil)
 	_ tenancy.UserDirectory     = (*auth.Plugin)(nil)
 
-<<<<<<< HEAD
 	_ core.Plugin          = (*activity.Plugin)(nil)
 	_ MigrationsPlugin     = (*activity.Plugin)(nil)
 	_ TemplatesPlugin      = (*activity.Plugin)(nil)
@@ -282,14 +281,13 @@ var (
 	_ RealtimePlugin       = (*activity.Plugin)(nil)
 	_ routing.RoutesPlugin = (*activity.Plugin)(nil)
 	_ activity.Audit       = (*activity.Plugin)(nil)
-=======
+
 	_ core.Plugin          = (*billing.Plugin)(nil)
 	_ MigrationsPlugin     = (*billing.Plugin)(nil)
 	_ TemplatesPlugin      = (*billing.Plugin)(nil)
 	_ ControllersPlugin    = (*billing.Plugin)(nil)
 	_ JobsPlugin           = (*billing.Plugin)(nil)
 	_ routing.RoutesPlugin = (*billing.Plugin)(nil)
->>>>>>> a038372 (feat(billing): add plans, pure-Go Stripe provider, webhooks, and DevBillingProvider)
 )
 
 // New constructs an Application with embedded assets, embedded templates,
