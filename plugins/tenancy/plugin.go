@@ -3,11 +3,13 @@ package tenancy
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -73,12 +75,21 @@ func New(configs ...Config) *Plugin {
 	if cfg.InviteTTL <= 0 {
 		cfg.InviteTTL = DefaultInviteTTL
 	}
+	if cfg.MaxPendingInvites == 0 {
+		cfg.MaxPendingInvites = DefaultMaxPendingInvites
+	}
+	if cfg.MaxInvitesPerHour == 0 {
+		cfg.MaxInvitesPerHour = DefaultMaxInvitesPerHour
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	var storeOpts []StoreOption
+	storeOpts := []StoreOption{
+		WithStoreMaxPendingInvites(cfg.MaxPendingInvites),
+		WithStoreMaxInvitesPerHour(cfg.MaxInvitesPerHour),
+	}
 	if cfg.Now != nil {
 		storeOpts = append(storeOpts, WithStoreClock(cfg.Now))
 	}
@@ -154,6 +165,10 @@ func (p *Plugin) Routes(routes *routing.RouteBuilder) {
 			Name:    "tenancy.invite",
 			Methods: []string{"POST"},
 		})
+		tr.Connect("/w/{slug}/invites/{inviteID}/revoke", map[string]string{"action": "revokeInvite"}, routing.RouteOptions{
+			Name:    "tenancy.invite_revoke",
+			Methods: []string{"POST"},
+		})
 		tr.Connect("/invites/accept", map[string]string{"action": "acceptInvite"}, routing.RouteOptions{
 			Name:    "tenancy.accept_invite",
 			Methods: []string{"GET", "POST"},
@@ -179,7 +194,7 @@ func (p *Plugin) Middleware(queue *cakehttp.MiddlewareQueue) *cakehttp.Middlewar
 			return next.Handle(req)
 		}
 		if _, _, ok := CurrentFromRequest(req); ok {
-			return next.Handle(req)
+			return handleWithScopedJSONSink(req, next)
 		}
 		return tenantMW.Process(req, next)
 	}))
@@ -220,8 +235,25 @@ func (p *Plugin) TenantMiddleware() cakehttp.Middleware {
 		}
 
 		req = WithTenantRequest(req, ws, mem)
-		return next.Handle(req)
+		return handleWithScopedJSONSink(req, next)
 	})
+}
+
+func handleWithScopedJSONSink(req *cakehttp.ServerRequest, next cakehttp.Handler) (*cakehttp.Response, error) {
+	sink := &scopedNotFoundSink{}
+	req = req.WithAttribute(scopedNotFoundSinkAttr, sink)
+	resp, err := next.Handle(req)
+	if err != nil && sink.message != "" && cakehttp.ErrorStatus(err) == http.StatusNotFound {
+		payload, marshalErr := json.Marshal(map[string]any{"error": sink.message})
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		jsonResp := cakehttp.NewResponse().SetStatus(http.StatusNotFound)
+		jsonResp.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		jsonResp.SetBody(string(payload))
+		return jsonResp, nil
+	}
+	return resp, err
 }
 
 // RegisterJobs records the jobs queue reference and ensures GoCake's async mail

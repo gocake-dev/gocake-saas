@@ -2,7 +2,9 @@ package tenancy_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"html"
 	"io"
 	"log/slog"
@@ -233,6 +235,7 @@ func setupStandaloneTenancyEnv(
 	users *stubUserDirectory,
 	mem *mailer.MemoryTransport,
 	seatLimit tenancy.SeatLimitFunc,
+	extraCfg ...func(*tenancy.Config),
 ) *standaloneEnv {
 	t.Helper()
 	utility.SetSalt("test-salt-at-least-32-characters-long-for-hmac-tenancy")
@@ -292,7 +295,7 @@ func setupStandaloneTenancyEnv(
 	}
 
 	queue := jobs.NewQueue(conn)
-	plug := tenancy.New(tenancy.Config{
+	cfg := tenancy.Config{
 		ConnectionName:           "default",
 		BaseURL:                  "https://tenancy.example.test",
 		CurrentUserID:            userIDFromCtx,
@@ -303,7 +306,13 @@ func setupStandaloneTenancyEnv(
 		JobQueue:                 queue,
 		Now:                      clock,
 		Logger:                   slog.New(slog.DiscardHandler),
-	})
+	}
+	for _, fn := range extraCfg {
+		if fn != nil {
+			fn(&cfg)
+		}
+	}
+	plug := tenancy.New(cfg)
 
 	tmpl := view.NewTemplates(appFS, false)
 	name, plugFS := plug.Templates()
@@ -416,8 +425,19 @@ func newUserClient(t *testing.T, serverURL, userID string) *http.Client {
 }
 
 func doGet(t *testing.T, cl *http.Client, target string) (*http.Response, string) {
+	return doGetWithHeaders(t, cl, target, nil)
+}
+
+func doGetWithHeaders(t *testing.T, cl *http.Client, target string, headers map[string]string) (*http.Response, string) {
 	t.Helper()
-	resp, err := cl.Get(target)
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := cl.Do(req)
 	if err != nil {
 		t.Fatalf("GET %s: %v", target, err)
 	}
@@ -430,6 +450,10 @@ func doGet(t *testing.T, cl *http.Client, target string) (*http.Response, string
 }
 
 func doPostForm(t *testing.T, cl *http.Client, target string, vals map[string]string) (*http.Response, string) {
+	return doPostFormWithHeaders(t, cl, target, vals, nil)
+}
+
+func doPostFormWithHeaders(t *testing.T, cl *http.Client, target string, vals map[string]string, headers map[string]string) (*http.Response, string) {
 	t.Helper()
 	form := url.Values{}
 	for k, v := range vals {
@@ -440,6 +464,9 @@ func doPostForm(t *testing.T, cl *http.Client, target string, vals map[string]st
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	resp, err := cl.Do(req)
 	if err != nil {
 		t.Fatalf("POST %s: %v", target, err)
@@ -771,10 +798,10 @@ func TestRBACLastOwnerGuardAndSeatLimitMultiDB(t *testing.T) {
 		}
 
 		// Last-Owner Guard blocks demoting or removing sole owner in Store and HTTP (422).
-		if _, err := env.plug.Store().UpdateMemberRole(ctx, ws.ID, "owner-1", tenancy.RoleAdmin); !errors.Is(err, tenancy.ErrLastOwner) {
+		if _, err := env.plug.Store().UpdateMemberRole(ctx, ws.ID, "owner-1", "owner-1", tenancy.RoleAdmin); !errors.Is(err, tenancy.ErrLastOwner) {
 			t.Fatalf("%s: Store.UpdateMemberRole last owner err = %v, want ErrLastOwner", dialect, err)
 		}
-		if err := env.plug.Store().RemoveMember(ctx, ws.ID, "owner-1"); !errors.Is(err, tenancy.ErrLastOwner) {
+		if err := env.plug.Store().RemoveMember(ctx, ws.ID, "owner-1", "owner-1"); !errors.Is(err, tenancy.ErrLastOwner) {
 			t.Fatalf("%s: Store.RemoveMember last owner err = %v, want ErrLastOwner", dialect, err)
 		}
 
@@ -876,6 +903,17 @@ func TestRBACLastOwnerGuardAndSeatLimitMultiDB(t *testing.T) {
 			"_csrfToken": adminCSRF,
 		}); r.StatusCode != http.StatusFound {
 			t.Fatalf("%s: admin remove member = %d, want 302", dialect, r.StatusCode)
+		}
+
+		// Store-level RBAC re-verification inside workspace-locked tx (eliminates TOCTOU).
+		if _, err := env.plug.Store().UpdateMemberRole(ctx, ws.ID, "admin-1", "owner-1", tenancy.RoleMember); !errors.Is(err, tenancy.ErrForbidden) {
+			t.Fatalf("%s: Store.UpdateMemberRole by admin err = %v, want ErrForbidden", dialect, err)
+		}
+		if err := env.plug.Store().RemoveMember(ctx, ws.ID, "admin-1", "owner-1"); !errors.Is(err, tenancy.ErrForbidden) {
+			t.Fatalf("%s: Store.RemoveMember owner by admin err = %v, want ErrForbidden", dialect, err)
+		}
+		if err := env.plug.Store().RemoveMember(ctx, ws.ID, "removed-user", "admin-1"); !errors.Is(err, tenancy.ErrForbidden) {
+			t.Fatalf("%s: Store.RemoveMember by non-member err = %v, want ErrForbidden", dialect, err)
 		}
 
 		// Owner promotes admin-1 to owner, THEN demoting/removing owner-1 succeeds!
@@ -985,13 +1023,39 @@ func TestScopedScaffoldIsolationMultiDB(t *testing.T) {
 			t.Fatalf("%s: scoped index leaked or omitted rows:\n%s", dialect, idxBody)
 		}
 
-		// Cross-tenant view / edit / delete on Beta project ID return 404 Not Found and never mutate Beta.
-		for _, urlPath := range []string{
-			"/w/alpha/projects/view/" + projB.ID,
-			"/w/alpha/projects/edit/" + projB.ID,
+		// Cross-tenant view / edit / delete on Beta project ID return 404 Not Found
+		// with IDENTICAL status and response body as nonexistent IDs (both HTML and JSON),
+		// and never mutate Beta.
+		missingID := utility.UUID()
+		for _, ep := range []struct {
+			prefix string
+		}{
+			{prefix: "/w/alpha/projects/view/"},
+			{prefix: "/w/alpha/projects/edit/"},
 		} {
-			if r, _ := doGet(t, clientA, env.srv.URL+urlPath); r.StatusCode != http.StatusNotFound {
-				t.Fatalf("%s: cross-tenant GET %s = %d, want 404", dialect, urlPath, r.StatusCode)
+			rMissingHTML, bodyMissingHTML := doGet(t, clientA, env.srv.URL+ep.prefix+missingID)
+			rForeignHTML, bodyForeignHTML := doGet(t, clientA, env.srv.URL+ep.prefix+projB.ID)
+			if rMissingHTML.StatusCode != http.StatusNotFound || rForeignHTML.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s: %s HTML status missing=%d foreign=%d, want 404", dialect, ep.prefix, rMissingHTML.StatusCode, rForeignHTML.StatusCode)
+			}
+			normMissingHTML := strings.ReplaceAll(bodyMissingHTML, missingID, "{id}")
+			normForeignHTML := strings.ReplaceAll(bodyForeignHTML, projB.ID, "{id}")
+			if normMissingHTML != normForeignHTML {
+				t.Fatalf("%s: %s HTML 404 body mismatch:\n--- missing ---\n%s\n--- foreign ---\n%s", dialect, ep.prefix, normMissingHTML, normForeignHTML)
+			}
+
+			jsonHdr := map[string]string{"Accept": "application/json"}
+			rMissingJSON, bodyMissingJSON := doGetWithHeaders(t, clientA, env.srv.URL+ep.prefix+missingID, jsonHdr)
+			rForeignJSON, bodyForeignJSON := doGetWithHeaders(t, clientA, env.srv.URL+ep.prefix+projB.ID, jsonHdr)
+			if rMissingJSON.StatusCode != http.StatusNotFound || rForeignJSON.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s: %s JSON status missing=%d foreign=%d, want 404", dialect, ep.prefix, rMissingJSON.StatusCode, rForeignJSON.StatusCode)
+			}
+			if bodyMissingJSON != bodyForeignJSON {
+				t.Fatalf("%s: %s JSON 404 body mismatch: missing=%s foreign=%s", dialect, ep.prefix, bodyMissingJSON, bodyForeignJSON)
+			}
+			var errPayload map[string]any
+			if err := json.Unmarshal([]byte(bodyForeignJSON), &errPayload); err != nil || errPayload["error"] == nil {
+				t.Fatalf("%s: %s expected JSON error shape, got %s (%v)", dialect, ep.prefix, bodyForeignJSON, err)
 			}
 		}
 
@@ -1002,10 +1066,26 @@ func TestScopedScaffoldIsolationMultiDB(t *testing.T) {
 			t.Fatalf("%s: AssociationOptions leaked cross-tenant category:\n%s", dialect, addFormBody)
 		}
 
-		if r, _ := doPostForm(t, clientA, env.srv.URL+"/w/alpha/projects/delete/"+projB.ID, map[string]string{
+		rDelMissing, bodyDelMissing := doPostForm(t, clientA, env.srv.URL+"/w/alpha/projects/delete/"+missingID, map[string]string{
 			"_csrfToken": csrfA,
-		}); r.StatusCode != http.StatusNotFound {
-			t.Fatalf("%s: cross-tenant delete = %d, want 404", dialect, r.StatusCode)
+		})
+		rDelForeign, bodyDelForeign := doPostForm(t, clientA, env.srv.URL+"/w/alpha/projects/delete/"+projB.ID, map[string]string{
+			"_csrfToken": csrfA,
+		})
+		if rDelMissing.StatusCode != http.StatusNotFound || rDelForeign.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: delete status missing=%d foreign=%d, want 404", dialect, rDelMissing.StatusCode, rDelForeign.StatusCode)
+		}
+		if strings.ReplaceAll(bodyDelMissing, missingID, "{id}") != strings.ReplaceAll(bodyDelForeign, projB.ID, "{id}") {
+			t.Fatalf("%s: delete HTML 404 body mismatch:\nmissing=%s\nforeign=%s", dialect, bodyDelMissing, bodyDelForeign)
+		}
+		rDelMissingJSON, bodyDelMissingJSON := doPostFormWithHeaders(t, clientA, env.srv.URL+"/w/alpha/projects/delete/"+missingID, map[string]string{
+			"_csrfToken": csrfA,
+		}, map[string]string{"Accept": "application/json"})
+		rDelForeignJSON, bodyDelForeignJSON := doPostFormWithHeaders(t, clientA, env.srv.URL+"/w/alpha/projects/delete/"+projB.ID, map[string]string{
+			"_csrfToken": csrfA,
+		}, map[string]string{"Accept": "application/json"})
+		if rDelMissingJSON.StatusCode != http.StatusNotFound || rDelForeignJSON.StatusCode != http.StatusNotFound || bodyDelMissingJSON != bodyDelForeignJSON {
+			t.Fatalf("%s: delete JSON 404 mismatch: missing=(%d,%s) foreign=(%d,%s)", dialect, rDelMissingJSON.StatusCode, bodyDelMissingJSON, rDelForeignJSON.StatusCode, bodyDelForeignJSON)
 		}
 		stillBeta, err := env.projects.Get(ctx, projB.ID)
 		if err != nil || stillBeta.Name != "Beta Secret" {
@@ -1079,4 +1159,485 @@ func TestWorkspacePolicyRBAC(t *testing.T) {
 	assertAllowed(memberCtx, "member.remove", memberTarget, true)
 	assertAllowed(memberCtx, "member.remove", ownerTarget, false)
 	assertAllowed(context.Background(), "workspace.read", ws, false)
+}
+
+func TestInviteRevocationAndInviterAuthorityMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		users := newStubUserDirectory(
+			stubUser{id: "owner-1", email: "owner1@example.com", verified: true},
+			stubUser{id: "owner-2", email: "owner2@example.com", verified: true},
+			stubUser{id: "admin-1", email: "admin1@example.com", verified: true},
+			stubUser{id: "invitee-1", email: "invitee1@example.com", verified: true},
+			stubUser{id: "invitee-2", email: "invitee2@example.com", verified: true},
+			stubUser{id: "invitee-3", email: "invitee3@example.com", verified: true},
+			stubUser{id: "other-owner", email: "other@example.com", verified: true},
+		)
+		mem := mailer.NewMemoryTransport()
+		env := setupStandaloneTenancyEnv(t, dsn, users, mem, nil)
+
+		wsA, _, err := env.plug.Store().CreateWorkspace(ctx, "owner-1", "Revoke Alpha", "revoke-alpha")
+		if err != nil {
+			t.Fatalf("%s: CreateWorkspace A: %v", dialect, err)
+		}
+		wsB, _, err := env.plug.Store().CreateWorkspace(ctx, "other-owner", "Revoke Beta", "revoke-beta")
+		if err != nil {
+			t.Fatalf("%s: CreateWorkspace B: %v", dialect, err)
+		}
+
+		// Add owner-2 and admin-1 to wsA.
+		o2Tok, _, err := env.plug.Store().CreateInvite(ctx, wsA.ID, "owner-1", "owner2@example.com", tenancy.RoleOwner, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := env.plug.Store().AcceptInvite(ctx, "owner-2", o2Tok); err != nil {
+			t.Fatal(err)
+		}
+		a1Tok, _, err := env.plug.Store().CreateInvite(ctx, wsA.ID, "owner-1", "admin1@example.com", tenancy.RoleAdmin, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := env.plug.Store().AcceptInvite(ctx, "admin-1", a1Tok); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Removed owner/admin's previously issued invite CANNOT be accepted anymore.
+		adminIssuedTok, _, err := env.plug.Store().CreateInvite(ctx, wsA.ID, "admin-1", "invitee1@example.com", tenancy.RoleMember, time.Hour)
+		if err != nil {
+			t.Fatalf("%s: admin CreateInvite: %v", dialect, err)
+		}
+		ownerIssuedAdminTok, _, err := env.plug.Store().CreateInvite(ctx, wsA.ID, "owner-2", "invitee2@example.com", tenancy.RoleAdmin, time.Hour)
+		if err != nil {
+			t.Fatalf("%s: owner-2 CreateInvite: %v", dialect, err)
+		}
+
+		// Remove admin-1 and demote owner-2 -> admin.
+		if err := env.plug.Store().RemoveMember(ctx, wsA.ID, "owner-1", "admin-1"); err != nil {
+			t.Fatalf("%s: remove admin-1: %v", dialect, err)
+		}
+		if _, err := env.plug.Store().UpdateMemberRole(ctx, wsA.ID, "owner-1", "owner-2", tenancy.RoleAdmin); err != nil {
+			t.Fatalf("%s: demote owner-2: %v", dialect, err)
+		}
+
+		// Neither invite can be accepted (both fail in Store and HTTP 400).
+		if _, _, _, err := env.plug.Store().AcceptInvite(ctx, "invitee-1", adminIssuedTok); !errors.Is(err, tenancy.ErrInviteRevoked) {
+			t.Fatalf("%s: removed admin invite accept err = %v, want ErrInviteRevoked", dialect, err)
+		}
+		if isMem, err := env.plug.IsMember(ctx, wsA.ID, "invitee-1"); err != nil || isMem {
+			t.Fatalf("%s: invitee-1 should not become member: (%v, %v)", dialect, isMem, err)
+		}
+		if _, _, _, err := env.plug.Store().AcceptInvite(ctx, "invitee-2", ownerIssuedAdminTok); !errors.Is(err, tenancy.ErrInviteRevoked) {
+			t.Fatalf("%s: demoted owner admin-role invite accept err = %v, want ErrInviteRevoked", dialect, err)
+		}
+		invitee2Client := newUserClient(t, env.srv.URL, "invitee-2")
+		_, accHTML := doGet(t, invitee2Client, env.srv.URL+"/invites/accept?token="+url.QueryEscape(ownerIssuedAdminTok))
+		accResp, _ := doPostForm(t, invitee2Client, env.srv.URL+"/invites/accept", map[string]string{
+			"_csrfToken": csrfFromBody(t, accHTML),
+			"token":      ownerIssuedAdminTok,
+		})
+		if accResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: HTTP accept of demoted inviter's invite = %d, want 400", dialect, accResp.StatusCode)
+		}
+		if isMem, err := env.plug.IsMember(ctx, wsA.ID, "invitee-2"); err != nil || isMem {
+			t.Fatalf("%s: invitee-2 should not become member: (%v, %v)", dialect, isMem, err)
+		}
+
+		// 2. Owner revokes a pending invite via POST /w/{slug}/invites/{id}/revoke;
+		//    foreign workspace invite ID returns 404.
+		ownerClient := newUserClient(t, env.srv.URL, "owner-1")
+		_, membersHTML := doGet(t, ownerClient, env.srv.URL+"/w/revoke-alpha/members")
+		csrfOwner := csrfFromBody(t, membersHTML)
+		if resp, _ := doPostForm(t, ownerClient, env.srv.URL+"/w/revoke-alpha/invites", map[string]string{
+			"_csrfToken": csrfOwner,
+			"email":      "invitee3@example.com",
+			"role":       tenancy.RoleMember,
+		}); resp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: create invite via HTTP = %d, want 302", dialect, resp.StatusCode)
+		}
+		if _, err := jobs.RunAllPending(ctx, env.conn, env.reg); err != nil {
+			t.Fatal(err)
+		}
+		revokedTok := extractInviteToken(t, mem.Last())
+		invRec, err := env.plug.Store().FindInviteByToken(ctx, revokedTok)
+		if err != nil || invRec == nil {
+			t.Fatalf("%s: FindInviteByToken: (%+v, %v)", dialect, invRec, err)
+		}
+
+		// Members page renders a CSRF-protected PostButton form without inline scripts/onclick.
+		_, memWithInvHTML := doGet(t, ownerClient, env.srv.URL+"/w/revoke-alpha/members")
+		expectedAction := "/w/revoke-alpha/invites/" + invRec.ID + "/revoke"
+		if !strings.Contains(memWithInvHTML, expectedAction) {
+			t.Fatalf("%s: members.html missing revoke PostButton for %s:\n%s", dialect, expectedAction, memWithInvHTML)
+		}
+		if strings.Contains(memWithInvHTML, "<script") || strings.Contains(memWithInvHTML, "onclick=") {
+			t.Fatalf("%s: members.html violates strict CSP:\n%s", dialect, memWithInvHTML)
+		}
+
+		// Foreign workspace invite created in wsB cannot be revoked from wsA (404).
+		_, foreignInv, err := env.plug.Store().CreateInvite(ctx, wsB.ID, "other-owner", "foreign@example.com", tenancy.RoleMember, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rForeign, _ := doPostForm(t, ownerClient, env.srv.URL+"/w/revoke-alpha/invites/"+foreignInv.ID+"/revoke", map[string]string{
+			"_csrfToken": csrfFromBody(t, memWithInvHTML),
+		}); rForeign.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: revoking foreign invite ID = %d, want 404", dialect, rForeign.StatusCode)
+		}
+
+		// Admin (demoted owner-2) CANNOT revoke an admin-role invite (403), CAN revoke member invite.
+		admin2Client := newUserClient(t, env.srv.URL, "owner-2")
+		_, admHTML := doGet(t, admin2Client, env.srv.URL+"/w/revoke-alpha/members")
+		admCSRF := csrfFromBody(t, admHTML)
+		_, admRoleInv, err := env.plug.Store().CreateInvite(ctx, wsA.ID, "owner-1", "adm-target@example.com", tenancy.RoleAdmin, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rAdmDeny, _ := doPostForm(t, admin2Client, env.srv.URL+"/w/revoke-alpha/invites/"+admRoleInv.ID+"/revoke", map[string]string{
+			"_csrfToken": admCSRF,
+		}); rAdmDeny.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: admin revoke admin-invite = %d, want 403", dialect, rAdmDeny.StatusCode)
+		}
+
+		// Owner revokes invitee3's pending invite via HTTP POST.
+		rRevoke, revBody := doPostForm(t, ownerClient, env.srv.URL+expectedAction, map[string]string{
+			"_csrfToken": csrfFromBody(t, memWithInvHTML),
+		})
+		if rRevoke.StatusCode != http.StatusFound || rRevoke.Header.Get("Location") != "/w/revoke-alpha/members" {
+			t.Fatalf("%s: owner revoke HTTP = %d Location=%q body=%s", dialect, rRevoke.StatusCode, rRevoke.Header.Get("Location"), revBody)
+		}
+
+		// Revoked invite can no longer be accepted, and repeating revoke returns 404.
+		if _, _, _, err := env.plug.Store().AcceptInvite(ctx, "invitee-3", revokedTok); !errors.Is(err, tenancy.ErrInviteRevoked) {
+			t.Fatalf("%s: accept revoked invite err = %v, want ErrInviteRevoked", dialect, err)
+		}
+		if rReRevoke, _ := doPostForm(t, ownerClient, env.srv.URL+expectedAction, map[string]string{
+			"_csrfToken": csrfFromBody(t, memWithInvHTML),
+		}); rReRevoke.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: re-revoke already revoked invite = %d, want 404", dialect, rReRevoke.StatusCode)
+		}
+	})
+}
+
+func TestInviteRelayAbuseThrottlingMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		users := newStubUserDirectory(
+			stubUser{id: "owner-1", email: "owner1@example.com", verified: true},
+			stubUser{id: "admin-1", email: "admin1@example.com", verified: true},
+		)
+		mem := mailer.NewMemoryTransport()
+		env := setupStandaloneTenancyEnv(t, dsn, users, mem, nil, func(cfg *tenancy.Config) {
+			cfg.MaxPendingInvites = 3
+			cfg.MaxInvitesPerHour = 4
+		})
+
+		ws, _, err := env.plug.Store().CreateWorkspace(ctx, "owner-1", "Throttle Corp", "throttle-corp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Second workspace owned by same user-id to verify per-inviter hourly window across workspaces.
+		wsOther, _, err := env.plug.Store().CreateWorkspace(ctx, "owner-1", "Other Corp", "other-corp")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ownerClient := newUserClient(t, env.srv.URL, "owner-1")
+		_, memHTML := doGet(t, ownerClient, env.srv.URL+"/w/throttle-corp/members")
+		csrfTok := csrfFromBody(t, memHTML)
+
+		// 1. Duplicate (workspace, email) pending invite is rejected with ErrInviteAlreadyPending / 409 Conflict.
+		if r, _ := doPostForm(t, ownerClient, env.srv.URL+"/w/throttle-corp/invites", map[string]string{
+			"_csrfToken": csrfTok,
+			"email":      "dup@example.com",
+			"role":       tenancy.RoleMember,
+		}); r.StatusCode != http.StatusFound {
+			t.Fatalf("%s: 1st invite = %d, want 302", dialect, r.StatusCode)
+		}
+		rDup, dupBody := doPostForm(t, ownerClient, env.srv.URL+"/w/throttle-corp/invites", map[string]string{
+			"_csrfToken": csrfTok,
+			"email":      "DUP@example.com",
+			"role":       tenancy.RoleMember,
+		})
+		if rDup.StatusCode != http.StatusConflict || !strings.Contains(dupBody, "already pending") {
+			t.Fatalf("%s: duplicate invite = (%d, body=%s), want 409 with flash", dialect, rDup.StatusCode, dupBody)
+		}
+
+		// 2. MaxPendingInvites = 3 cap enforcement.
+		if _, _, err := env.plug.Store().CreateInvite(ctx, ws.ID, "owner-1", "p2@example.com", tenancy.RoleMember, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		_, inv3, err := env.plug.Store().CreateInvite(ctx, ws.ID, "owner-1", "p3@example.com", tenancy.RoleMember, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rPendCap, pendBody := doPostForm(t, ownerClient, env.srv.URL+"/w/throttle-corp/invites", map[string]string{
+			"_csrfToken": csrfTok,
+			"email":      "p4@example.com",
+			"role":       tenancy.RoleMember,
+		})
+		if rPendCap.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(pendBody, "pending invitation limit") {
+			t.Fatalf("%s: over MaxPendingInvites = (%d, body=%s), want 422", dialect, rPendCap.StatusCode, pendBody)
+		}
+
+		// Revoking inv3 frees a pending slot (now 2 active pending invites),
+		// AND brings total created in the last hour to 3 (so 1 more is allowed before hitting MaxInvitesPerHour=4).
+		if err := env.plug.Store().RevokeInvite(ctx, ws.ID, "owner-1", inv3.ID); err != nil {
+			t.Fatalf("%s: revoke inv3: %v", dialect, err)
+		}
+		if r4, _ := doPostForm(t, ownerClient, env.srv.URL+"/w/throttle-corp/invites", map[string]string{
+			"_csrfToken": csrfTok,
+			"email":      "p4@example.com",
+			"role":       tenancy.RoleMember,
+		}); r4.StatusCode != http.StatusFound {
+			t.Fatalf("%s: 4th invite after revoke = %d, want 302", dialect, r4.StatusCode)
+		}
+
+		// 3. Revoking an active invite drops pending back to 2 (< MaxPendingInvites=3),
+		//    yet CANNOT bypass the hourly sliding-window rate cap (MaxInvitesPerHour=4 -> 429 Too Many Requests).
+		pendingList, err := env.plug.Store().ListPendingInvites(ctx, ws.ID)
+		if err != nil || len(pendingList) != 3 {
+			t.Fatalf("%s: ListPendingInvites = (%d, %v), want 3", dialect, len(pendingList), err)
+		}
+		if err := env.plug.Store().RevokeInvite(ctx, ws.ID, "owner-1", pendingList[0].ID); err != nil {
+			t.Fatalf("%s: revoke pending invite: %v", dialect, err)
+		}
+		rRate, rateBody := doPostForm(t, ownerClient, env.srv.URL+"/w/throttle-corp/invites", map[string]string{
+			"_csrfToken": csrfTok,
+			"email":      "p5@example.com",
+			"role":       tenancy.RoleMember,
+		})
+		if rRate.StatusCode != http.StatusTooManyRequests || !strings.Contains(rateBody, "Too many invitations") {
+			t.Fatalf("%s: over MaxInvitesPerHour = (%d, body=%s), want 429", dialect, rRate.StatusCode, rateBody)
+		}
+		if _, _, err := env.plug.Store().CreateInvite(ctx, wsOther.ID, "owner-1", "cross-ws@example.com", tenancy.RoleMember, time.Hour); !errors.Is(err, tenancy.ErrInviteRateLimited) {
+			t.Fatalf("%s: same inviter across wsOther err = %v, want ErrInviteRateLimited", dialect, err)
+		}
+
+		// Advancing clock by 61 minutes resets the 1-hour sliding window!
+		env.setClock(time.Date(2026, 9, 1, 13, 1, 0, 0, time.UTC))
+		if _, _, err := env.plug.Store().CreateInvite(ctx, wsOther.ID, "owner-1", "cross-ws@example.com", tenancy.RoleMember, time.Hour); err != nil {
+			t.Fatalf("%s: invite after sliding window expiry err = %v", dialect, err)
+		}
+	})
+}
+
+func TestScopedAssociationOptionsFailClosedMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		conn := configureDefaultConn(t, dsn)
+		src := migrations.NewSource()
+		tenancy.RegisterMigrations(src)
+		migrateTestDB(t, ctx, conn, src)
+
+		if _, err := conn.Execute(ctx, `CREATE TABLE global_tags (id VARCHAR(64) PRIMARY KEY, name VARCHAR(120) NOT NULL)`); err != nil {
+			t.Fatalf("%s: create global_tags: %v", dialect, err)
+		}
+		if _, err := conn.Execute(ctx, `CREATE TABLE scoped_items (id VARCHAR(64) PRIMARY KEY, workspace_id VARCHAR(64) NOT NULL, global_tag_id VARCHAR(64) NOT NULL, name VARCHAR(120) NOT NULL)`); err != nil {
+			t.Fatalf("%s: create scoped_items: %v", dialect, err)
+		}
+		if _, err := conn.Insert(ctx, "global_tags", map[string]any{"id": "tag-1", "name": "Secret Global Tag"}, nil); err != nil {
+			t.Fatal(err)
+		}
+
+		type globalTag struct {
+			orm.Entity
+			ID   string `json:"id" orm:"id"`
+			Name string `json:"name" orm:"name"`
+		}
+		type scopedItem struct {
+			orm.Entity
+			ID          string     `json:"id" orm:"id"`
+			WorkspaceID string     `json:"workspace_id" orm:"workspace_id"`
+			GlobalTagID string     `json:"global_tag_id" orm:"global_tag_id"`
+			Name        string     `json:"name" orm:"name"`
+			GlobalTag   *globalTag `json:"global_tag,omitempty" orm:"global_tag"`
+		}
+
+		tagsTbl := orm.NewTable[globalTag](orm.TableConfig{
+			Alias: "GlobalTags", Table: "global_tags", Connection: "default", PrimaryKey: []string{"id"}, DisplayField: []string{"name"},
+		})
+		itemsTbl := orm.NewTable[scopedItem](orm.TableConfig{
+			Alias: "ScopedItems", Table: "scoped_items", Connection: "default", PrimaryKey: []string{"id"}, DisplayField: []string{"name"},
+		})
+		orm.AddBelongsTo(itemsTbl, "GlobalTags", tagsTbl, orm.BelongsToConfig{
+			ForeignKey: []string{"global_tag_id"},
+			Property:   "global_tag",
+		})
+
+		sc := tenancy.Scoped[scopedItem](itemsTbl, "workspace_id", nil)
+		ws := &tenancy.Workspace{ID: "ws-1", Slug: "alpha", Name: "Alpha"}
+		mem := &tenancy.Membership{ID: "m-1", WorkspaceID: "ws-1", UserID: "u-1", Role: tenancy.RoleOwner}
+		tenantCtx := tenancy.WithTenant(ctx, ws, mem)
+
+		opts, err := sc.AssociationOptions(tenantCtx, nil, "GlobalTags")
+		if err != nil {
+			t.Fatalf("%s: AssociationOptions err = %v", dialect, err)
+		}
+		if opts == nil || len(opts) != 0 {
+			t.Fatalf("%s: expected non-nil empty []view.Option for unscoped target table, got %#v", dialect, opts)
+		}
+	})
+}
+
+func TestConcurrentOwnerRemovalAndSeatLimitMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		users := newStubUserDirectory(
+			stubUser{id: "owner-1", email: "owner1@example.com", verified: true},
+			stubUser{id: "owner-2", email: "owner2@example.com", verified: true},
+			stubUser{id: "owner-3", email: "owner3@example.com", verified: true},
+			stubUser{id: "owner-4", email: "owner4@example.com", verified: true},
+		)
+		mem := mailer.NewMemoryTransport()
+		env := setupStandaloneTenancyEnv(t, dsn, users, mem, func(_ context.Context, _ string) (int, error) {
+			return 3, nil
+		})
+
+		// 1. Concurrent mutual owner removal (owner-1 removes owner-2 while owner-2 removes owner-1).
+		wsMutual, _, err := env.plug.Store().CreateWorkspace(ctx, "owner-1", "Mutual Corp", "mutual-corp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		o2Tok, _, err := env.plug.Store().CreateInvite(ctx, wsMutual.ID, "owner-1", "owner2@example.com", tenancy.RoleOwner, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := env.plug.Store().AcceptInvite(ctx, "owner-2", o2Tok); err != nil {
+			t.Fatal(err)
+		}
+
+		startMutual := make(chan struct{})
+		mutualErrs := make([]error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-startMutual
+			mutualErrs[0] = env.plug.Store().RemoveMember(ctx, wsMutual.ID, "owner-1", "owner-2")
+		}()
+		go func() {
+			defer wg.Done()
+			<-startMutual
+			mutualErrs[1] = env.plug.Store().RemoveMember(ctx, wsMutual.ID, "owner-2", "owner-1")
+		}()
+		close(startMutual)
+		wg.Wait()
+
+		var mutualSuccess, mutualFail int
+		for _, e := range mutualErrs {
+			if e == nil {
+				mutualSuccess++
+			} else if errors.Is(e, tenancy.ErrLastOwner) || errors.Is(e, tenancy.ErrForbidden) {
+				mutualFail++
+			} else {
+				t.Fatalf("%s: unexpected mutual removal error: %v", dialect, e)
+			}
+		}
+		if mutualSuccess != 1 || mutualFail != 1 {
+			t.Fatalf("%s: mutual removal results = %v, want 1 success + 1 failure", dialect, mutualErrs)
+		}
+		memsMutual, err := env.plug.Store().ListMemberships(ctx, wsMutual.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if countOwners(memsMutual) < 1 {
+			t.Fatalf("%s: mutual owner removal left 0 owners: %+v", dialect, memsMutual)
+		}
+
+		// 2. Concurrent simultaneous self-leave by 2 owners (owner-3 and owner-4):
+		//    exact 1 succeeds and exact 1 fails with ErrLastOwner.
+		wsSelf, _, err := env.plug.Store().CreateWorkspace(ctx, "owner-3", "Self Corp", "self-corp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		o4Tok, _, err := env.plug.Store().CreateInvite(ctx, wsSelf.ID, "owner-3", "owner4@example.com", tenancy.RoleOwner, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := env.plug.Store().AcceptInvite(ctx, "owner-4", o4Tok); err != nil {
+			t.Fatal(err)
+		}
+		startSelf := make(chan struct{})
+		selfErrs := make([]error, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-startSelf
+			selfErrs[0] = env.plug.Store().RemoveMember(ctx, wsSelf.ID, "owner-3", "owner-3")
+		}()
+		go func() {
+			defer wg.Done()
+			<-startSelf
+			selfErrs[1] = env.plug.Store().RemoveMember(ctx, wsSelf.ID, "owner-4", "owner-4")
+		}()
+		close(startSelf)
+		wg.Wait()
+
+		var selfSuccess, selfLastOwner int
+		for _, e := range selfErrs {
+			if e == nil {
+				selfSuccess++
+			} else if errors.Is(e, tenancy.ErrLastOwner) {
+				selfLastOwner++
+			} else {
+				t.Fatalf("%s: unexpected self removal error: %v", dialect, e)
+			}
+		}
+		if selfSuccess != 1 || selfLastOwner != 1 {
+			t.Fatalf("%s: concurrent self-leave = %v, want 1 success + 1 ErrLastOwner", dialect, selfErrs)
+		}
+		memsSelf, err := env.plug.Store().ListMemberships(ctx, wsSelf.ID)
+		if err != nil || countOwners(memsSelf) != 1 {
+			t.Fatalf("%s: self removal owners = %+v (err=%v), want 1 owner", dialect, memsSelf, err)
+		}
+
+		// 3. Concurrent invites at SeatLimit = 3 (1 owner + up to 2 pending invites across 6 racers).
+		wsSeat, _, err := env.plug.Store().CreateWorkspace(ctx, "owner-1", "Concurrent Seat", "concurrent-seat")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const racers = 6
+		startSeat := make(chan struct{})
+		seatErrs := make([]error, racers)
+		wg.Add(racers)
+		for i := range racers {
+			go func(idx int) {
+				defer wg.Done()
+				<-startSeat
+				email := fmt.Sprintf("racer-%d@example.com", idx)
+				_, _, seatErrs[idx] = env.plug.Store().CreateInvite(ctx, wsSeat.ID, "owner-1", email, tenancy.RoleMember, time.Hour)
+			}(i)
+		}
+		close(startSeat)
+		wg.Wait()
+
+		var seatSuccess, seatRejected int
+		for _, e := range seatErrs {
+			if e == nil {
+				seatSuccess++
+			} else if errors.Is(e, tenancy.ErrSeatLimitReached) {
+				seatRejected++
+			} else {
+				t.Fatalf("%s: unexpected concurrent invite error: %v", dialect, e)
+			}
+		}
+		if seatSuccess != 2 || seatRejected != racers-2 {
+			t.Fatalf("%s: concurrent seat invites success=%d rejected=%d errs=%v, want 2 success + %d ErrSeatLimitReached", dialect, seatSuccess, seatRejected, seatErrs, racers-2)
+		}
+		seatMems, _ := env.plug.Store().ListMemberships(ctx, wsSeat.ID)
+		seatPending, _ := env.plug.Store().ListPendingInvites(ctx, wsSeat.ID)
+		if len(seatMems)+len(seatPending) != 3 {
+			t.Fatalf("%s: occupied seats = %d (%d members + %d pending), want 3", dialect, len(seatMems)+len(seatPending), len(seatMems), len(seatPending))
+		}
+	})
+}
+
+func countOwners(mems []tenancy.Membership) int {
+	owners := 0
+	for _, m := range mems {
+		if m.Role == tenancy.RoleOwner {
+			owners++
+		}
+	}
+	return owners
 }

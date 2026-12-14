@@ -31,9 +31,16 @@ const (
 
 	// UnlimitedSeats disables workspace seat caps when returned by SeatLimitFunc.
 	UnlimitedSeats = -1
+	// UnlimitedInvites disables MaxPendingInvites or MaxInvitesPerHour when configured.
+	UnlimitedInvites = -1
+	// DefaultMaxPendingInvites is the default cap on active pending invitations per workspace.
+	DefaultMaxPendingInvites = 25
+	// DefaultMaxInvitesPerHour is the default sliding-window invite creation cap per workspace and inviter.
+	DefaultMaxInvitesPerHour = 20
 
-	workspaceRequestAttr  = "tenancy.workspace"
-	membershipRequestAttr = "tenancy.membership"
+	workspaceRequestAttr   = "tenancy.workspace"
+	membershipRequestAttr  = "tenancy.membership"
+	scopedNotFoundSinkAttr = "tenancy.scoped_not_found_sink"
 )
 
 var (
@@ -56,6 +63,16 @@ var (
 	ErrSeatLimitReached = errors.New("tenancy: workspace seat limit reached")
 	// ErrInvalidOrExpiredInvite is returned when an invite token is missing, unknown, expired, or consumed.
 	ErrInvalidOrExpiredInvite = errors.New("tenancy: invite link is invalid or has expired")
+	// ErrInviteNotFound is returned when a targeted workspace invite does not exist or is no longer pending.
+	ErrInviteNotFound = errors.New("tenancy: invite not found")
+	// ErrInviteRevoked is returned when an invite has been revoked or its inviter lost invite authority.
+	ErrInviteRevoked = errors.New("tenancy: invite has been revoked")
+	// ErrInviteAlreadyPending is returned when an active pending invite already exists for (workspace, email).
+	ErrInviteAlreadyPending = errors.New("tenancy: an invite is already pending for this email address")
+	// ErrPendingInviteLimit is returned when a workspace reaches MaxPendingInvites active pending invitations.
+	ErrPendingInviteLimit = errors.New("tenancy: workspace pending invite limit reached")
+	// ErrInviteRateLimited is returned when workspace or inviter hourly invite creation exceeds MaxInvitesPerHour.
+	ErrInviteRateLimited = errors.New("tenancy: invite rate limit exceeded")
 	// ErrInviteEmailMismatch is returned when an invite token belongs to a different email address.
 	ErrInviteEmailMismatch = errors.New("tenancy: invite does not match the signed-in email address")
 	// ErrEmailNotVerified is returned when an account with an unverified email attempts to accept an invite.
@@ -108,8 +125,14 @@ type Config struct {
 	JobQueueFunc             func() *jobs.Queue
 	Logger                   *slog.Logger
 	InviteTTL                time.Duration
+	MaxPendingInvites        int
+	MaxInvitesPerHour        int
 	Now                      func() time.Time
 	UseJobs                  *bool
+}
+
+type scopedNotFoundSink struct {
+	message string
 }
 
 type tenantContext struct {

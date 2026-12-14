@@ -14,7 +14,9 @@ import (
 	"github.com/gocake-dev/gocake/controller"
 	"github.com/gocake-dev/gocake/database/schema"
 	"github.com/gocake-dev/gocake/orm"
+	"github.com/gocake-dev/gocake/routing"
 	"github.com/gocake-dev/gocake/scaffold"
+	"github.com/gocake-dev/gocake/utility"
 	"github.com/gocake-dev/gocake/view"
 )
 
@@ -194,6 +196,10 @@ func Scoped[E any](table *orm.Table[E], tenantColumn string, authorize func(ctx 
 	s := scaffold.New(table)
 	s.ExcludeFields = []string{tenantColumn}
 
+	modelClass := utility.Singularize(table.Alias())
+	modelKey := utility.Humanize(utility.Underscore(modelClass), "_")
+	modelName := utility.Humanize(modelClass, "_")
+
 	s.ScopeQuery = func(ctx context.Context, ctrl controller.Controller, q *orm.Query[E]) (*orm.Query[E], error) {
 		_, ws, _, ok := resolveTenantFromController(ctx, ctrl)
 		if !ok {
@@ -218,12 +224,16 @@ func Scoped[E any](table *orm.Table[E], tenantColumn string, authorize func(ctx 
 		}
 		switch action {
 		case "view", "edit", "delete":
+			label := modelKey
+			if action == "delete" {
+				label = modelName
+			}
 			if entity == nil {
-				return notFoundError("Record not found.", ErrForbidden)
+				return scopedRecordNotFoundError(ctrl, s.JSON, label)
 			}
 			val, hasCol := orm.ColumnValue(entity, tenantColumn)
 			if !hasCol || !sameTenantValue(val, ws.ID) {
-				return notFoundError("Record not found.", ErrForbidden)
+				return scopedRecordNotFoundError(ctrl, s.JSON, label)
 			}
 		case "add":
 			if entity != nil {
@@ -253,27 +263,33 @@ func Scoped[E any](table *orm.Table[E], tenantColumn string, authorize func(ctx 
 			return nil, missingTenantError()
 		}
 		a, err := table.GetAssociation(assoc)
-		if err != nil || a == nil {
+		if err != nil {
 			return nil, err
+		}
+		if a == nil {
+			return []view.Option{}, nil
 		}
 		target := a.TargetTable()
 		if target == nil {
-			return nil, nil
+			return []view.Option{}, nil
 		}
 		cols, err := target.Columns(enrichedCtx)
 		if err != nil {
 			return nil, err
 		}
 		if !slices.ContainsFunc(cols, func(c schema.Column) bool { return c.Name == tenantColumn }) {
-			return nil, nil
+			return []view.Option{}, nil
 		}
 		pks := target.PrimaryKey()
 		if len(pks) != 1 {
 			return nil, fmt.Errorf("tenancy: target %s has unsupported primary key", target.Alias())
 		}
 		dispCols, err := target.DisplayField(enrichedCtx)
-		if err != nil || len(dispCols) == 0 {
+		if err != nil {
 			return nil, err
+		}
+		if len(dispCols) == 0 {
+			return []view.Option{}, nil
 		}
 		rows, err := target.FindAny("").
 			Where(map[string]any{target.AliasField(tenantColumn): ws.ID}).
@@ -311,6 +327,36 @@ func resolveTenantFromController(ctx context.Context, ctrl controller.Controller
 		}
 	}
 	return resolveTenantContext(ctx, req)
+}
+
+func scopedRecordNotFoundError(ctrl controller.Controller, forceJSON bool, modelLabel string) error {
+	notFoundErr := cakehttp.NewNotFoundError("Invalid " + modelLabel)
+	if rc, ok := ctrl.(requestController); ok {
+		if req := rc.Request(); req != nil && scaffoldWantsJSON(forceJSON, req) {
+			if raw, hasSink := req.Attribute(scopedNotFoundSinkAttr); hasSink {
+				if sink, ok := raw.(*scopedNotFoundSink); ok && sink != nil {
+					sink.message = notFoundErr.Message
+				}
+			}
+		}
+	}
+	return notFoundErr
+}
+
+func scaffoldWantsJSON(forceJSON bool, req *cakehttp.ServerRequest) bool {
+	if forceJSON {
+		return true
+	}
+	if req == nil {
+		return false
+	}
+	if p, ok := routing.RequestParams(req); ok && strings.EqualFold(p.Ext, "json") {
+		return true
+	}
+	if ext, ok := req.Param("_ext").(string); ok && strings.EqualFold(ext, "json") {
+		return true
+	}
+	return cakehttp.PreferredType(req, "application/json", "text/html") == "application/json"
 }
 
 func isWriteHTTPMethod(ctrl controller.Controller) bool {

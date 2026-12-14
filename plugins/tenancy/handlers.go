@@ -118,10 +118,18 @@ func (c *TenancyController) Invite(ctx context.Context) error {
 	_, inv, err := c.plugin.createInviteAndDispatch(tenantCtx, c.Request(), ws, userID, email, role)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrForbidden), errors.Is(err, ErrMembershipNotFound):
+			return forbiddenError("You do not have permission to invite members with that role.", ErrForbidden)
 		case errors.Is(err, ErrAlreadyMember):
 			return c.renderMembersError(tenantCtx, ws, mem, userID, http.StatusUnprocessableEntity, "That user is already a member of this workspace.", email, role)
+		case errors.Is(err, ErrInviteAlreadyPending):
+			return c.renderMembersError(tenantCtx, ws, mem, userID, http.StatusConflict, "An invitation is already pending for that email address.", email, role)
 		case errors.Is(err, ErrSeatLimitReached):
 			return c.renderMembersError(tenantCtx, ws, mem, userID, http.StatusUnprocessableEntity, "Workspace seat limit reached.", email, role)
+		case errors.Is(err, ErrPendingInviteLimit):
+			return c.renderMembersError(tenantCtx, ws, mem, userID, http.StatusUnprocessableEntity, "Workspace pending invitation limit reached. Revoke an existing invitation before sending another.", email, role)
+		case errors.Is(err, ErrInviteRateLimited):
+			return c.renderMembersError(tenantCtx, ws, mem, userID, http.StatusTooManyRequests, "Too many invitations sent recently. Please try again later.", email, role)
 		case errors.Is(err, ErrInvalidEmail), errors.Is(err, ErrInvalidRole):
 			return c.renderMembersError(tenantCtx, ws, mem, userID, http.StatusUnprocessableEntity, err.Error(), email, role)
 		default:
@@ -131,6 +139,36 @@ func (c *TenancyController) Invite(ctx context.Context) error {
 
 	c.plugin.emitAudit(tenantCtx, ws.ID, userID, "tenancy.invite_created", "invite:"+inv.ID, map[string]any{"email": inv.Email, "role": inv.Role})
 	c.Flash().Success("Invitation sent to " + inv.Email + ".")
+	return c.Redirect("/w/" + ws.Slug + "/members")
+}
+
+// RevokeInvite handles POST /w/{slug}/invites/{inviteID}/revoke.
+func (c *TenancyController) RevokeInvite(ctx context.Context) error {
+	if err := c.Request().AllowMethod(http.MethodPost); err != nil {
+		return err
+	}
+	tenantCtx, ws, mem, userID, err := c.requireTenant(ctx)
+	if err != nil {
+		return err
+	}
+	if !CanInvite(mem.Role, RoleMember) {
+		return forbiddenError("You do not have permission to revoke workspace invitations.", ErrForbidden)
+	}
+
+	inviteID := c.routeParam("inviteID")
+	if err := c.plugin.store.RevokeInvite(tenantCtx, ws.ID, userID, inviteID); err != nil {
+		switch {
+		case errors.Is(err, ErrInviteNotFound):
+			return notFoundError("Invitation not found.", ErrInviteNotFound)
+		case errors.Is(err, ErrForbidden), errors.Is(err, ErrMembershipNotFound):
+			return forbiddenError("You do not have permission to revoke this invitation.", ErrForbidden)
+		default:
+			return err
+		}
+	}
+
+	c.plugin.emitAudit(tenantCtx, ws.ID, userID, "tenancy.invite_revoked", "invite:"+inviteID, map[string]any{"invite_id": inviteID})
+	c.Flash().Success("Invitation revoked.")
 	return c.Redirect("/w/" + ws.Slug + "/members")
 }
 
@@ -164,6 +202,10 @@ func (c *TenancyController) AcceptInvite(ctx context.Context) error {
 	ws, mem, inv, err := c.plugin.store.AcceptInvite(ctx, userID, token)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrInviteRevoked):
+			c.Flash().Error("This invitation has been revoked.")
+			c.Response().SetStatus(http.StatusBadRequest)
+			return nil
 		case errors.Is(err, ErrInvalidOrExpiredInvite):
 			c.Flash().Error("Invitation link is invalid or has expired.")
 			c.Response().SetStatus(http.StatusBadRequest)
@@ -212,8 +254,11 @@ func (c *TenancyController) UpdateRole(ctx context.Context) error {
 		return err
 	}
 
-	updated, err := c.plugin.store.UpdateMemberRole(tenantCtx, ws.ID, target.UserID, newRole)
+	updated, err := c.plugin.store.UpdateMemberRole(tenantCtx, ws.ID, userID, target.UserID, newRole)
 	if err != nil {
+		if errors.Is(err, ErrForbidden) {
+			return forbiddenError("You do not have permission to change workspace member roles.", ErrForbidden)
+		}
 		if errors.Is(err, ErrLastOwner) {
 			return c.renderMembersError(tenantCtx, ws, mem, userID, http.StatusUnprocessableEntity, "Cannot demote the last owner of a workspace.", "", RoleMember)
 		}
@@ -246,7 +291,10 @@ func (c *TenancyController) RemoveMember(ctx context.Context) error {
 		return err
 	}
 
-	if err := c.plugin.store.RemoveMember(tenantCtx, ws.ID, target.UserID); err != nil {
+	if err := c.plugin.store.RemoveMember(tenantCtx, ws.ID, userID, target.UserID); err != nil {
+		if errors.Is(err, ErrForbidden) {
+			return forbiddenError("You do not have permission to remove this workspace member.", ErrForbidden)
+		}
 		if errors.Is(err, ErrLastOwner) {
 			return c.renderMembersError(tenantCtx, ws, mem, userID, http.StatusUnprocessableEntity, "Cannot remove the last owner of a workspace.", "", RoleMember)
 		}

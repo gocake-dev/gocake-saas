@@ -83,6 +83,7 @@ type WorkspaceInvite struct {
 	InvitedBy   string     `json:"invited_by" orm:"invited_by"`
 	ExpiresAt   time.Time  `json:"expires_at" orm:"expires_at"`
 	AcceptedAt  *time.Time `json:"accepted_at" orm:"accepted_at"`
+	RevokedAt   *time.Time `json:"revoked_at" orm:"revoked_at"`
 	CreatedAt   time.Time  `json:"created_at" orm:"created_at"`
 }
 
@@ -242,15 +243,38 @@ func WithStoreSeatLimit(fn SeatLimitFunc) StoreOption {
 	}
 }
 
+// WithStoreMaxPendingInvites sets the maximum active pending invites per workspace.
+// Zero keeps DefaultMaxPendingInvites; a negative value disables the cap.
+func WithStoreMaxPendingInvites(limit int) StoreOption {
+	return func(s *Store) {
+		if limit != 0 {
+			s.maxPendingInvites = limit
+		}
+	}
+}
+
+// WithStoreMaxInvitesPerHour sets the sliding-window hourly invite cap per
+// workspace and per inviter. Zero keeps DefaultMaxInvitesPerHour; a negative
+// value disables the cap.
+func WithStoreMaxInvitesPerHour(limit int) StoreOption {
+	return func(s *Store) {
+		if limit != 0 {
+			s.maxInvitesPerHour = limit
+		}
+	}
+}
+
 // Store provides transactional multi-tenant workspace, membership, and invite persistence.
 type Store struct {
-	connProvider func() (*database.Connection, error)
-	workspaces   *orm.Table[Workspace]
-	memberships  *orm.Table[Membership]
-	invites      *orm.Table[WorkspaceInvite]
-	users        UserDirectory
-	seatLimit    SeatLimitFunc
-	now          func() time.Time
+	connProvider      func() (*database.Connection, error)
+	workspaces        *orm.Table[Workspace]
+	memberships       *orm.Table[Membership]
+	invites           *orm.Table[WorkspaceInvite]
+	users             UserDirectory
+	seatLimit         SeatLimitFunc
+	maxPendingInvites int
+	maxInvitesPerHour int
+	now               func() time.Time
 }
 
 // NewStore constructs a Store bound dynamically to connectionName in datasource.
@@ -285,8 +309,10 @@ func NewStoreWithConn(conn *database.Connection, opts ...StoreOption) *Store {
 
 func newStore(connectionName string, provider func() (*database.Connection, error), opts ...StoreOption) *Store {
 	s := &Store{
-		connProvider: provider,
-		now:          utcNow,
+		connProvider:      provider,
+		maxPendingInvites: DefaultMaxPendingInvites,
+		maxInvitesPerHour: DefaultMaxInvitesPerHour,
+		now:               utcNow,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -453,6 +479,14 @@ func (s *Store) CreateInviteWithTxHook(
 				return ErrWorkspaceNotFound
 			}
 
+			inviterMem, invMemErr := s.findMembershipTx(txCtx, wsID, inviterID)
+			if invMemErr != nil {
+				return invMemErr
+			}
+			if inviterMem == nil || !CanInvite(inviterMem.Role, role) {
+				return ErrForbidden
+			}
+
 			if s.users != nil {
 				existingUID, lookupErr := s.users.IDByVerifiedEmail(txCtx, normalizedEmail)
 				if lookupErr == nil && strings.TrimSpace(existingUID) != "" {
@@ -467,6 +501,14 @@ func (s *Store) CreateInviteWithTxHook(
 			}
 
 			now := s.now()
+			dupCount, dupErr := s.countActivePendingInviteForEmailTx(txCtx, conn, wsID, normalizedEmail, now)
+			if dupErr != nil {
+				return dupErr
+			}
+			if dupCount > 0 {
+				return ErrInviteAlreadyPending
+			}
+
 			if s.seatLimit != nil {
 				limit, limitErr := s.seatLimit(txCtx, wsID)
 				if limitErr != nil {
@@ -483,6 +525,26 @@ func (s *Store) CreateInviteWithTxHook(
 				}
 			}
 
+			if s.maxPendingInvites > 0 {
+				pending, pendErr := s.countActivePendingInvitesTx(txCtx, conn, wsID, now)
+				if pendErr != nil {
+					return pendErr
+				}
+				if pending >= s.maxPendingInvites {
+					return ErrPendingInviteLimit
+				}
+			}
+
+			if s.maxInvitesPerHour > 0 {
+				recent, rateErr := s.countRecentInvitesTx(txCtx, conn, wsID, inviterID, now.Add(-time.Hour))
+				if rateErr != nil {
+					return rateErr
+				}
+				if recent >= s.maxInvitesPerHour {
+					return ErrInviteRateLimited
+				}
+			}
+
 			inv := &WorkspaceInvite{
 				ID:          utility.UUID(),
 				WorkspaceID: wsID,
@@ -492,6 +554,7 @@ func (s *Store) CreateInviteWithTxHook(
 				InvitedBy:   inviterID,
 				ExpiresAt:   now.Add(ttl).UTC().Truncate(time.Microsecond),
 				AcceptedAt:  nil,
+				RevokedAt:   nil,
 				CreatedAt:   now,
 			}
 			ok, saveErr := s.invites.Save(txCtx, inv)
@@ -514,6 +577,86 @@ func (s *Store) CreateInviteWithTxHook(
 		return "", nil, err
 	}
 	return rawToken, savedInvite, nil
+}
+
+// RevokeInvite revokes an unaccepted invitation scoped to wsID on behalf of
+// actorUserID inside a workspace-locked transaction, re-verifying CanInvite.
+func (s *Store) RevokeInvite(ctx context.Context, wsID, actorUserID, inviteID string) error {
+	wsID = strings.TrimSpace(wsID)
+	actorUserID = strings.TrimSpace(actorUserID)
+	inviteID = strings.TrimSpace(inviteID)
+	if wsID == "" {
+		return ErrWorkspaceNotFound
+	}
+	if actorUserID == "" {
+		return ErrUnauthenticated
+	}
+	if inviteID == "" {
+		return ErrInviteNotFound
+	}
+
+	conn, err := s.connProvider()
+	if err != nil {
+		return err
+	}
+
+	return retrySQLiteBusy(ctx, conn, func() error {
+		return s.withTx(ctx, conn, func(txCtx context.Context) error {
+			ws, lockErr := s.lockWorkspaceTx(txCtx, conn, wsID)
+			if lockErr != nil {
+				return lockErr
+			}
+			if ws == nil {
+				return ErrWorkspaceNotFound
+			}
+
+			actor, actorErr := s.findMembershipTx(txCtx, wsID, actorUserID)
+			if actorErr != nil {
+				return actorErr
+			}
+			if actor == nil {
+				return ErrForbidden
+			}
+
+			inv, invErr := s.invites.Find().
+				Where(map[string]any{
+					s.invites.AliasField("workspace_id"):        wsID,
+					s.invites.AliasField("id"):                  inviteID,
+					s.invites.AliasField("accepted_at") + " IS": nil,
+					s.invites.AliasField("revoked_at") + " IS":  nil,
+				}).
+				First(txCtx)
+			if invErr != nil {
+				return invErr
+			}
+			if inv == nil {
+				return ErrInviteNotFound
+			}
+			if !CanInvite(actor.Role, inv.Role) {
+				return ErrForbidden
+			}
+
+			now := s.now()
+			qi := conn.QuoteIdentifier
+			nowTyped := database.Typed(now, "datetimefractional")
+			revokeSQL := fmt.Sprintf(
+				"UPDATE %s SET %s = ? WHERE %s = ? AND %s = ? AND %s IS NULL AND %s IS NULL",
+				qi("workspace_invites"), qi("revoked_at"), qi("id"), qi("workspace_id"), qi("accepted_at"), qi("revoked_at"),
+			)
+			res, execErr := conn.Execute(txCtx, revokeSQL, nowTyped, inv.ID, wsID)
+			if execErr != nil {
+				return execErr
+			}
+			affected, affErr := res.RowsAffected()
+			if affErr != nil {
+				return affErr
+			}
+			if affected != 1 {
+				return ErrInviteNotFound
+			}
+			return nil
+		})
+	})
 }
 
 // AcceptInvite validates userID's verified email against rawToken's invite, marks the
@@ -583,6 +726,9 @@ func (s *Store) AcceptInvite(ctx context.Context, userID, rawToken string) (*Wor
 			}
 
 			now := s.now()
+			if inv.RevokedAt != nil {
+				return ErrInviteRevoked
+			}
 			if inv.AcceptedAt != nil || !inv.ExpiresAt.UTC().After(now) {
 				return ErrInvalidOrExpiredInvite
 			}
@@ -591,6 +737,14 @@ func (s *Store) AcceptInvite(ctx context.Context, userID, rawToken string) (*Wor
 			}
 			if roleErr := ValidateRole(inv.Role); roleErr != nil {
 				return roleErr
+			}
+
+			inviterMem, invMemErr := s.findMembershipTx(txCtx, ws.ID, inv.InvitedBy)
+			if invMemErr != nil {
+				return invMemErr
+			}
+			if inviterMem == nil || !CanInvite(inviterMem.Role, inv.Role) {
+				return ErrInviteRevoked
 			}
 
 			existing, memErr := s.findMembershipTx(txCtx, ws.ID, uid)
@@ -604,8 +758,8 @@ func (s *Store) AcceptInvite(ctx context.Context, userID, rawToken string) (*Wor
 			qi := conn.QuoteIdentifier
 			nowTyped := database.Typed(now, "datetimefractional")
 			claimSQL := fmt.Sprintf(
-				"UPDATE %s SET %s = ? WHERE %s = ? AND %s IS NULL AND %s > ?",
-				qi("workspace_invites"), qi("accepted_at"), qi("id"), qi("accepted_at"), qi("expires_at"),
+				"UPDATE %s SET %s = ? WHERE %s = ? AND %s IS NULL AND %s IS NULL AND %s > ?",
+				qi("workspace_invites"), qi("accepted_at"), qi("id"), qi("accepted_at"), qi("revoked_at"), qi("expires_at"),
 			)
 			res, execErr := conn.Execute(txCtx, claimSQL, nowTyped, inv.ID, nowTyped)
 			if execErr != nil {
@@ -669,14 +823,19 @@ func (s *Store) AcceptInvite(ctx context.Context, userID, rawToken string) (*Wor
 	return outWS, outMem, outInv, nil
 }
 
-// UpdateMemberRole updates targetUserID's role in wsID inside a transaction,
-// refusing to demote the workspace's last owner (ErrLastOwner).
-func (s *Store) UpdateMemberRole(ctx context.Context, wsID, targetUserID, newRole string) (*Membership, error) {
+// UpdateMemberRole updates targetUserID's role in wsID on behalf of actorUserID
+// inside a workspace-locked transaction, re-verifying CanChangeRole and refusing
+// to demote the workspace's last owner (ErrLastOwner).
+func (s *Store) UpdateMemberRole(ctx context.Context, wsID, actorUserID, targetUserID, newRole string) (*Membership, error) {
 	wsID = strings.TrimSpace(wsID)
+	actorUserID = strings.TrimSpace(actorUserID)
 	targetUserID = strings.TrimSpace(targetUserID)
 	newRole = strings.TrimSpace(newRole)
 	if wsID == "" {
 		return nil, ErrWorkspaceNotFound
+	}
+	if actorUserID == "" {
+		return nil, ErrUnauthenticated
 	}
 	if targetUserID == "" {
 		return nil, ErrMembershipNotFound
@@ -701,12 +860,23 @@ func (s *Store) UpdateMemberRole(ctx context.Context, wsID, targetUserID, newRol
 				return ErrWorkspaceNotFound
 			}
 
+			actor, actorErr := s.findMembershipTx(txCtx, wsID, actorUserID)
+			if actorErr != nil {
+				return actorErr
+			}
+			if actor == nil || !CanChangeRole(actor.Role, "", newRole) {
+				return ErrForbidden
+			}
+
 			mem, findErr := s.findMembershipTx(txCtx, wsID, targetUserID)
 			if findErr != nil {
 				return findErr
 			}
 			if mem == nil {
 				return ErrMembershipNotFound
+			}
+			if !CanChangeRole(actor.Role, mem.Role, newRole) {
+				return ErrForbidden
 			}
 
 			if mem.Role == RoleOwner && newRole != RoleOwner {
@@ -743,13 +913,18 @@ func (s *Store) UpdateMemberRole(ctx context.Context, wsID, targetUserID, newRol
 	return updated, nil
 }
 
-// RemoveMember deletes targetUserID's membership in wsID inside a transaction,
-// refusing to remove the workspace's last owner (ErrLastOwner).
-func (s *Store) RemoveMember(ctx context.Context, wsID, targetUserID string) error {
+// RemoveMember deletes targetUserID's membership in wsID on behalf of actorUserID
+// inside a workspace-locked transaction, re-verifying CanRemoveMember and refusing
+// to remove the workspace's last owner (ErrLastOwner).
+func (s *Store) RemoveMember(ctx context.Context, wsID, actorUserID, targetUserID string) error {
 	wsID = strings.TrimSpace(wsID)
+	actorUserID = strings.TrimSpace(actorUserID)
 	targetUserID = strings.TrimSpace(targetUserID)
 	if wsID == "" {
 		return ErrWorkspaceNotFound
+	}
+	if actorUserID == "" {
+		return ErrUnauthenticated
 	}
 	if targetUserID == "" {
 		return ErrMembershipNotFound
@@ -770,12 +945,26 @@ func (s *Store) RemoveMember(ctx context.Context, wsID, targetUserID string) err
 				return ErrWorkspaceNotFound
 			}
 
+			actor, actorErr := s.findMembershipTx(txCtx, wsID, actorUserID)
+			if actorErr != nil {
+				return actorErr
+			}
+			if actor == nil {
+				return ErrForbidden
+			}
+			if actor.Role == RoleMember && targetUserID != actor.UserID {
+				return ErrForbidden
+			}
+
 			mem, findErr := s.findMembershipTx(txCtx, wsID, targetUserID)
 			if findErr != nil {
 				return findErr
 			}
 			if mem == nil {
 				return ErrMembershipNotFound
+			}
+			if !CanRemoveMember(actor.Role, actor.UserID, mem) {
+				return ErrForbidden
 			}
 
 			if mem.Role == RoleOwner {
@@ -909,7 +1098,7 @@ func (s *Store) ListMemberships(ctx context.Context, wsID string) ([]Membership,
 		All(ctx)
 }
 
-// ListPendingInvites lists unaccepted, non-expired invites for wsID.
+// ListPendingInvites lists unaccepted, unrevoked, non-expired invites for wsID.
 func (s *Store) ListPendingInvites(ctx context.Context, wsID string) ([]WorkspaceInvite, error) {
 	wsID = strings.TrimSpace(wsID)
 	if wsID == "" {
@@ -920,6 +1109,7 @@ func (s *Store) ListPendingInvites(ctx context.Context, wsID string) ([]Workspac
 		Where(map[string]any{
 			s.invites.AliasField("workspace_id"):        wsID,
 			s.invites.AliasField("accepted_at") + " IS": nil,
+			s.invites.AliasField("revoked_at") + " IS":  nil,
 			s.invites.AliasField("expires_at >"):        now,
 		}).
 		OrderByAsc(s.invites.AliasField("created_at")).
@@ -973,6 +1163,33 @@ func (s *Store) countOwnersTx(txCtx context.Context, conn *database.Connection, 
 	return queryIntCount(txCtx, conn, query, wsID, RoleOwner)
 }
 
+func (s *Store) countActivePendingInvitesTx(txCtx context.Context, conn *database.Connection, wsID string, now time.Time) (int, error) {
+	qi := conn.QuoteIdentifier
+	inviteSQL := fmt.Sprintf(
+		"SELECT COUNT(*) FROM %s WHERE %s = ? AND %s IS NULL AND %s IS NULL AND %s > ?",
+		qi("workspace_invites"), qi("workspace_id"), qi("accepted_at"), qi("revoked_at"), qi("expires_at"),
+	)
+	return queryIntCount(txCtx, conn, inviteSQL, wsID, database.Typed(now, "datetimefractional"))
+}
+
+func (s *Store) countActivePendingInviteForEmailTx(txCtx context.Context, conn *database.Connection, wsID, normalizedEmail string, now time.Time) (int, error) {
+	qi := conn.QuoteIdentifier
+	dupSQL := fmt.Sprintf(
+		"SELECT COUNT(*) FROM %s WHERE %s = ? AND %s = ? AND %s IS NULL AND %s IS NULL AND %s > ?",
+		qi("workspace_invites"), qi("workspace_id"), qi("email"), qi("accepted_at"), qi("revoked_at"), qi("expires_at"),
+	)
+	return queryIntCount(txCtx, conn, dupSQL, wsID, normalizedEmail, database.Typed(now, "datetimefractional"))
+}
+
+func (s *Store) countRecentInvitesTx(txCtx context.Context, conn *database.Connection, wsID, inviterID string, cutoff time.Time) (int, error) {
+	qi := conn.QuoteIdentifier
+	rateSQL := fmt.Sprintf(
+		"SELECT COUNT(*) FROM %s WHERE (%s = ? OR %s = ?) AND %s >= ?",
+		qi("workspace_invites"), qi("workspace_id"), qi("invited_by"), qi("created_at"),
+	)
+	return queryIntCount(txCtx, conn, rateSQL, wsID, inviterID, database.Typed(cutoff, "datetimefractional"))
+}
+
 func (s *Store) countOccupiedSeatsTx(txCtx context.Context, conn *database.Connection, wsID string, now time.Time) (int, error) {
 	qi := conn.QuoteIdentifier
 	memberSQL := fmt.Sprintf(
@@ -984,11 +1201,7 @@ func (s *Store) countOccupiedSeatsTx(txCtx context.Context, conn *database.Conne
 		return 0, err
 	}
 
-	inviteSQL := fmt.Sprintf(
-		"SELECT COUNT(*) FROM %s WHERE %s = ? AND %s IS NULL AND %s > ?",
-		qi("workspace_invites"), qi("workspace_id"), qi("accepted_at"), qi("expires_at"),
-	)
-	pending, err := queryIntCount(txCtx, conn, inviteSQL, wsID, database.Typed(now, "datetimefractional"))
+	pending, err := s.countActivePendingInvitesTx(txCtx, conn, wsID, now)
 	if err != nil {
 		return 0, err
 	}

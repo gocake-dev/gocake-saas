@@ -70,6 +70,7 @@ func (m *TenancyCreateWorkspaceInvitesTable) Change(ctx context.Context) error {
 		AddColumn("invited_by", migrations.TypeString, migrations.Options{"limit": 64, "null": false}).
 		AddColumn("expires_at", migrations.TypeDatetime, migrations.Options{"limit": 6, "null": false}).
 		AddColumn("accepted_at", migrations.TypeDatetime, migrations.Options{"limit": 6, "null": true}).
+		AddColumn("revoked_at", migrations.TypeDatetime, migrations.Options{"limit": 6, "null": true}).
 		AddColumn("created_at", migrations.TypeDatetime, migrations.Options{"limit": 6, "null": false, "default": "CURRENT_TIMESTAMP"}).
 		AddIndex([]string{"workspace_id"}, migrations.Options{"name": "idx_workspace_invites_workspace_id"}).
 		AddIndex([]string{"email"}, migrations.Options{"name": "idx_workspace_invites_email"}).

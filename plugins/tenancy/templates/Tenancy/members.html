@@ -106,14 +106,22 @@
                 <th>Email</th>
                 <th>Role</th>
                 <th>Expires</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody>
+              {{ $wsSlug := .workspace.Slug }}
+              {{ $actorRole := .membership.Role }}
               {{ range .invites }}
                 <tr>
                   <td>{{ .Email }}</td>
                   <td><span class="badge">{{ .Role }}</span></td>
                   <td>{{ .ExpiresAt.Format "2006-01-02 15:04" }} UTC</td>
+                  <td>
+                    {{ if or (eq $actorRole "owner") (and (eq $actorRole "admin") (eq .Role "member")) }}
+                      {{ (form).PostButton "Revoke" (printf "/w/%s/invites/%s/revoke" $wsSlug .ID) "class" "btn btn-sm btn-danger" "form.class" "nav-logout-form" }}
+                    {{ end }}
+                  </td>
                 </tr>
               {{ end }}
             </tbody>
