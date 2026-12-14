@@ -1,0 +1,21 @@
+{{assign "title" "Verify email"}}
+<section class="auth-shell">
+  <div class="card auth-card">
+    <h1>Verify your email</h1>
+    <p class="auth-subtitle">Paste your verification token below or open the link from your email.</p>
+
+    <form method="post" action="/auth/verify" accept-charset="utf-8">
+      <input type="hidden" name="_csrfToken" value="{{ .csrfToken }}">
+
+      <div class="input">
+        <label class="form-label" for="verify-token">Verification token</label>
+        <input id="verify-token" type="text" name="token" value="{{ .token }}" required autocomplete="off">
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" type="submit">Verify email</button>
+        <a class="btn" href="/auth/login">Back to sign in</a>
+      </div>
+    </form>
+  </div>
+</section>

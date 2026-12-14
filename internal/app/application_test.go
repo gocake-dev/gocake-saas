@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -37,12 +38,14 @@ import (
 	"github.com/gocake-dev/gocake/view"
 
 	"github.com/gocake-dev/gocake-saas/internal/app"
+	"github.com/gocake-dev/gocake-saas/plugins/auth"
 	"github.com/gocake-dev/gocake-saas/testutil"
 )
 
 var (
-	scriptNonceRe = regexp.MustCompile(`<script[^>]+src="/js/htmx\.min\.js"[^>]+nonce="([^"]+)"`)
-	hxHeadersRe   = regexp.MustCompile(`hx-headers='([^']+)'`)
+	scriptNonceRe  = regexp.MustCompile(`<script[^>]+src="/js/htmx\.min\.js"[^>]+nonce="([^"]+)"`)
+	hxHeadersRe    = regexp.MustCompile(`hx-headers='([^']+)'`)
+	appCSRFInputRe = regexp.MustCompile(`name="_csrfToken"\s+value="([^"]+)"`)
 )
 
 // testEchoPlugin exercises every extractable plugin interface in internal/app.
@@ -237,7 +240,7 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		if err := json.Unmarshal([]byte(inspectOut), &report); err != nil {
 			t.Fatalf("%s: invalid inspect JSON: %v\n%s", dialect, err, inspectOut)
 		}
-		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 4 || len(report.Migrations.Pending) != 0 {
+		if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 7 || len(report.Migrations.Pending) != 0 {
 			t.Fatalf("%s: unexpected migration state: %+v", dialect, report.Migrations)
 		}
 
@@ -287,6 +290,9 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		}
 		if !strings.Contains(body1, "Acme SaaS") {
 			t.Fatalf("%s: expected appName in landing page body", dialect)
+		}
+		if !strings.Contains(body1, `/auth/login`) || !strings.Contains(body1, `/auth/register`) {
+			t.Fatalf("%s: expected logged-out nav to contain /auth/login and /auth/register:\n%s", dialect, body1)
 		}
 
 		hxMatch := hxHeadersRe.FindStringSubmatch(body1)
@@ -1013,6 +1019,272 @@ func TestSecureCSRFCookieOnHTTPSBaseURLAndIdempotentClose(t *testing.T) {
 	if err := a.Hub().Publish(context.Background(), "t", realtime.Event{Name: "x"}); !errors.Is(err, realtime.ErrHubClosed) {
 		t.Fatalf("expected ErrHubClosed after Close(), got %v", err)
 	}
+}
+
+func TestApplicationAuthE2EMultiDB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		testutil.SetDefaultDSN(t, dsn)
+		t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+		t.Setenv("APP_FULL_BASE_URL", "http://127.0.0.1")
+		t.Cleanup(func() {
+			_ = routing.SetFullBaseURL("")
+		})
+
+		memMailer := mailer.NewMemoryTransport()
+		a := newTestApp(t,
+			app.WithAppName("Auth SaaS"),
+			app.WithMailerTransport(memMailer),
+		)
+		if a.Auth() == nil {
+			t.Fatal("expected default auth plugin mounted")
+		}
+
+		migOut := consoletest.NewStubOutput()
+		code, err := console.NewCommandRunner(a, "cake").Run(
+			context.Background(),
+			[]string{"cake", "migrations", "migrate", "--no-lock"},
+			console.NewConsoleIo(migOut, consoletest.NewStubOutput(), nil),
+		)
+		if err != nil || code != console.CodeSuccess {
+			t.Fatalf("%s: migrate code=%d err=%v out=%s", dialect, code, err, migOut.Output())
+		}
+
+		datasource.Drop("default")
+		if err := a.Bootstrap(context.Background()); err != nil {
+			t.Fatalf("%s: Bootstrap: %v", dialect, err)
+		}
+		srvCfg, err := a.ServerConfig()
+		if err != nil {
+			t.Fatalf("%s: ServerConfig: %v", dialect, err)
+		}
+		if _, ok := srvCfg.Session.Handler.(*auth.UserSessionHandler); !ok {
+			t.Fatalf("%s: expected ServerConfig().Session.Handler to be *auth.UserSessionHandler, got %T", dialect, srvCfg.Session.Handler)
+		}
+
+		srv := httptest.NewServer(cakehttp.NewServer(a, srvCfg, slog.New(slog.DiscardHandler)))
+		defer srv.Close()
+
+		newClient := func() *http.Client {
+			jar, jarErr := cookiejar.New(nil)
+			if jarErr != nil {
+				t.Fatal(jarErr)
+			}
+			return &http.Client{
+				Jar: jar,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+		}
+
+		browserA := newClient()
+		browserB := newClient()
+		ctx := context.Background()
+
+		const base = "http://127.0.0.1"
+
+		// Unauthenticated /dashboard redirects to /auth/login?redirect=%2Fdashboard.
+		unauthDash, _ := mustGet(t, browserA, srv.URL+"/dashboard")
+		if unauthDash.StatusCode != http.StatusFound || unauthDash.Header.Get("Location") != base+"/auth/login?redirect=%2Fdashboard" {
+			t.Fatalf("%s: unauth /dashboard = %d Location=%q", dialect, unauthDash.StatusCode, unauthDash.Header.Get("Location"))
+		}
+
+		// Register via app shell with mass-assignment attempt.
+		_, regPage := mustGet(t, browserA, srv.URL+"/auth/register")
+		regCSRF := extractInputCSRF(t, regPage)
+		regResp, regBody := mustPostForm(t, browserA, srv.URL+"/auth/register", map[string]string{
+			"_csrfToken":     regCSRF,
+			"name":           "Alice",
+			"email":          "  Alice@Example.com ",
+			"password":       "correct-password-123",
+			"is_super_admin": "true",
+		})
+		if regResp.StatusCode != http.StatusFound || regResp.Header.Get("Location") != base+"/auth/login" {
+			t.Fatalf("%s: POST /auth/register = %d Location=%q body=%s", dialect, regResp.StatusCode, regResp.Header.Get("Location"), regBody)
+		}
+
+		rawConn, err := datasource.Get("default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := rawConn.(*database.Connection)
+		processed, err := jobs.RunAllPending(ctx, conn, a.JobRegistry())
+		if err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending verify = (%d, %v)", dialect, processed, err)
+		}
+		memMailer.AssertCount(t, 1)
+		memMailer.AssertSentTo(t, "alice@example.com")
+
+		alice, err := a.Auth().UserStore().FindByEmail(ctx, "alice@example.com")
+		if err != nil || alice == nil {
+			t.Fatalf("%s: FindByEmail: (%+v, %v)", dialect, alice, err)
+		}
+		if _, err := a.Auth().IDByVerifiedEmail(ctx, "alice@example.com"); !errors.Is(err, auth.ErrEmailNotVerified) {
+			t.Fatalf("%s: IDByVerifiedEmail before verify = %v, want ErrEmailNotVerified", dialect, err)
+		}
+		if isAdmin, err := a.Auth().IsSuperAdmin(ctx, alice.ID); err != nil || isAdmin {
+			t.Fatalf("%s: IsSuperAdmin = (%v, %v), want (false, nil)", dialect, isAdmin, err)
+		}
+
+		// Open verify link and confirm verified lookup.
+		verifyTok := extractLinkToken(t, memMailer.Last().GetBodyText(), base+"/auth/verify?token=")
+		verifyResp, _ := mustGet(t, browserA, srv.URL+"/auth/verify?token="+verifyTok)
+		if verifyResp.StatusCode != http.StatusFound || verifyResp.Header.Get("Location") != base+"/auth/login" {
+			t.Fatalf("%s: GET /auth/verify = %d Location=%q", dialect, verifyResp.StatusCode, verifyResp.Header.Get("Location"))
+		}
+		if verifiedID, err := a.Auth().IDByVerifiedEmail(ctx, "ALICE@example.com"); err != nil || verifiedID != alice.ID {
+			t.Fatalf("%s: IDByVerifiedEmail after verify = (%q, %v), want %q", dialect, verifiedID, err, alice.ID)
+		}
+		if gotEmail, err := a.Auth().EmailByID(ctx, alice.ID); err != nil || gotEmail != "alice@example.com" {
+			t.Fatalf("%s: EmailByID = (%q, %v), want alice@example.com", dialect, gotEmail, err)
+		}
+
+		// Sign in Browser A and Browser B; verify nav switches to Dashboard + logout form; check open redirect protection.
+		doAppLogin := func(cl *http.Client, pw, redirectParam string) (*http.Response, string) {
+			loginURL := srv.URL + "/auth/login"
+			if redirectParam != "" {
+				loginURL += "?redirect=" + redirectParam
+			}
+			_, formHTML := mustGet(t, cl, loginURL)
+			return mustPostForm(t, cl, loginURL, map[string]string{
+				"_csrfToken": extractInputCSRF(t, formHTML),
+				"email":      "Alice@Example.com",
+				"password":   pw,
+			})
+		}
+
+		badResp, _ := doAppLogin(browserA, "wrong-password-123", "")
+		if badResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s: wrong password login = %d, want 401", dialect, badResp.StatusCode)
+		}
+		evilLogin, _ := doAppLogin(browserA, "correct-password-123", "https://evil.example/phish")
+		if evilLogin.StatusCode != http.StatusFound || evilLogin.Header.Get("Location") != base+"/dashboard" {
+			t.Fatalf("%s: open redirect = %d Location=%q", dialect, evilLogin.StatusCode, evilLogin.Header.Get("Location"))
+		}
+		okB, _ := doAppLogin(browserB, "correct-password-123", "")
+		if okB.StatusCode != http.StatusFound {
+			t.Fatalf("%s: Browser B login = %d", dialect, okB.StatusCode)
+		}
+
+		homeResp, homeBody := mustGet(t, browserA, srv.URL+"/")
+		if homeResp.StatusCode != http.StatusOK || !strings.Contains(homeBody, "/dashboard") || !strings.Contains(homeBody, "/auth/logout") || strings.Contains(homeBody, `href="/auth/login"`) {
+			t.Fatalf("%s: logged-in home nav unexpected (%d):\n%s", dialect, homeResp.StatusCode, homeBody)
+		}
+
+		// GET /auth/logout rejected; POST /auth/logout works; then log Browser A back in for reset invalidation test.
+		getLogout, _ := mustGet(t, browserA, srv.URL+"/auth/logout")
+		if getLogout.StatusCode != http.StatusNotFound && getLogout.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("%s: GET /auth/logout = %d", dialect, getLogout.StatusCode)
+		}
+		postLogout, _ := mustPostForm(t, browserA, srv.URL+"/auth/logout", map[string]string{
+			"_csrfToken": extractInputCSRF(t, homeBody),
+		})
+		if postLogout.StatusCode != http.StatusFound || postLogout.Header.Get("Location") != base+"/auth/login" {
+			t.Fatalf("%s: POST /auth/logout = %d Location=%q", dialect, postLogout.StatusCode, postLogout.Header.Get("Location"))
+		}
+		if r, _ := mustGet(t, browserA, srv.URL+"/dashboard"); r.StatusCode != http.StatusFound {
+			t.Fatalf("%s: expected /dashboard after logout to redirect, got %d", dialect, r.StatusCode)
+		}
+		okA, _ := doAppLogin(browserA, "correct-password-123", "")
+		if okA.StatusCode != http.StatusFound {
+			t.Fatalf("%s: Browser A re-login = %d", dialect, okA.StatusCode)
+		}
+
+		// Password reset via anonymous browser invalidates BOTH Browser A and Browser B sessions.
+		memMailer.Reset()
+		anon := newClient()
+		_, forgotHTML := mustGet(t, anon, srv.URL+"/auth/forgot-password")
+		forgotCSRF := extractInputCSRF(t, forgotHTML)
+		fExist, _ := mustPostForm(t, anon, srv.URL+"/auth/forgot-password", map[string]string{
+			"_csrfToken": forgotCSRF,
+			"email":      "alice@example.com",
+		})
+		fMissing, _ := mustPostForm(t, anon, srv.URL+"/auth/forgot-password", map[string]string{
+			"_csrfToken": forgotCSRF,
+			"email":      "doesnotexist@example.com",
+		})
+		if fExist.StatusCode != http.StatusFound || fMissing.StatusCode != http.StatusFound ||
+			fExist.Header.Get("Location") != fMissing.Header.Get("Location") {
+			t.Fatalf("%s: forgot-password responses differ: %v vs %v", dialect, fExist.Header.Get("Location"), fMissing.Header.Get("Location"))
+		}
+
+		processed, err = jobs.RunAllPending(ctx, conn, a.JobRegistry())
+		if err != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending reset = (%d, %v)", dialect, processed, err)
+		}
+		resetTok := extractLinkToken(t, memMailer.Last().GetBodyText(), base+"/auth/reset-password?token=")
+		_, resetHTML := mustGet(t, anon, srv.URL+"/auth/reset-password?token="+resetTok)
+		resetDone, _ := mustPostForm(t, anon, srv.URL+"/auth/reset-password", map[string]string{
+			"_csrfToken": extractInputCSRF(t, resetHTML),
+			"token":      resetTok,
+			"password":   "updated-password-456",
+		})
+		if resetDone.StatusCode != http.StatusFound || resetDone.Header.Get("Location") != base+"/auth/login" {
+			t.Fatalf("%s: complete reset = %d Location=%q", dialect, resetDone.StatusCode, resetDone.Header.Get("Location"))
+		}
+
+		for label, cl := range map[string]*http.Client{"A": browserA, "B": browserB} {
+			r, _ := mustGet(t, cl, srv.URL+"/dashboard")
+			if r.StatusCode != http.StatusFound || !strings.HasPrefix(r.Header.Get("Location"), base+"/auth/login") {
+				t.Fatalf("%s: browser %s survived reset! status=%d Location=%q", dialect, label, r.StatusCode, r.Header.Get("Location"))
+			}
+		}
+
+		oldLogin, _ := doAppLogin(browserA, "correct-password-123", "")
+		if oldLogin.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s: old password still worked: %d", dialect, oldLogin.StatusCode)
+		}
+		newLogin, _ := doAppLogin(browserA, "updated-password-456", "")
+		if newLogin.StatusCode != http.StatusFound {
+			t.Fatalf("%s: new password login failed: %d", dialect, newLogin.StatusCode)
+		}
+	})
+}
+
+func extractInputCSRF(t *testing.T, body string) string {
+	t.Helper()
+	m := appCSRFInputRe.FindStringSubmatch(body)
+	if len(m) != 2 || m[1] == "" {
+		t.Fatalf("missing _csrfToken hidden input:\n%s", body)
+	}
+	return html.UnescapeString(m[1])
+}
+
+func extractLinkToken(t *testing.T, body, prefix string) string {
+	t.Helper()
+	idx := strings.Index(body, prefix)
+	if idx < 0 {
+		t.Fatalf("body %q missing %q", body, prefix)
+	}
+	raw := strings.Fields(body[idx:])[0]
+	_, q, ok := strings.Cut(raw, "token=")
+	if !ok || q == "" {
+		t.Fatalf("missing token in %q", raw)
+	}
+	return q
+}
+
+func mustPostForm(t *testing.T, client *http.Client, targetURL string, fields map[string]string) (*http.Response, string) {
+	t.Helper()
+	form := url.Values{}
+	for k, v := range fields {
+		form.Set(k, v)
+	}
+	req, err := http.NewRequest(http.MethodPost, targetURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", targetURL, err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read POST %s: %v", targetURL, err)
+	}
+	return resp, string(body)
 }
 
 func mustGet(t *testing.T, client *http.Client, targetURL string) (*http.Response, string) {

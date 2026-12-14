@@ -538,3 +538,33 @@ dialog::backdrop {
 .htmx-request.htmx-indicator {
   opacity: 1;
 }
+
+/* Authentication layout helpers */
+.nav-logout-form {
+  display: inline-flex;
+  margin: 0;
+}
+
+.auth-shell {
+  display: flex;
+  justify-content: center;
+  padding: 1rem 0;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 28rem;
+  padding: 2rem;
+}
+
+.auth-card h1 {
+  margin: 0 0 0.35rem;
+  font-size: 1.5rem;
+  line-height: 1.25;
+}
+
+.auth-subtitle {
+  margin: 0 0 1.5rem;
+  color: var(--text-muted);
+  font-size: 0.9375rem;
+}

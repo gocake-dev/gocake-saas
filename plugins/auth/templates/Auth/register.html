@@ -1,0 +1,34 @@
+{{assign "title" "Create account"}}
+<section class="auth-shell">
+  <div class="card auth-card">
+    <h1>Create account</h1>
+    <p class="auth-subtitle">Start your workspace with email &amp; password authentication.</p>
+
+    <form method="post" action="/auth/register" accept-charset="utf-8">
+      <input type="hidden" name="_csrfToken" value="{{ .csrfToken }}">
+
+      <div class="input{{ if index .errors "name" }} error{{ end }}">
+        <label class="form-label" for="register-name">Full name</label>
+        <input id="register-name" type="text" name="name" value="{{ .name }}" required autocomplete="name">
+        {{ with index .errors "name" }}<div class="error-message">{{ . }}</div>{{ end }}
+      </div>
+
+      <div class="input{{ if index .errors "email" }} error{{ end }}">
+        <label class="form-label" for="register-email">Email address</label>
+        <input id="register-email" type="email" name="email" value="{{ .email }}" required autocomplete="email">
+        {{ with index .errors "email" }}<div class="error-message">{{ . }}</div>{{ end }}
+      </div>
+
+      <div class="input{{ if index .errors "password" }} error{{ end }}">
+        <label class="form-label" for="register-password">Password (minimum 10 characters)</label>
+        <input id="register-password" type="password" name="password" minlength="10" required autocomplete="new-password">
+        {{ with index .errors "password" }}<div class="error-message">{{ . }}</div>{{ end }}
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" type="submit">Create account</button>
+        <a class="btn" href="/auth/login">Already have an account?</a>
+      </div>
+    </form>
+  </div>
+</section>

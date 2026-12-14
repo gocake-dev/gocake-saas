@@ -20,16 +20,13 @@
           <li><a class="nav-link" href="/">Home</a></li>
           <li><a class="nav-link" href="/healthz">Health</a></li>
           <li><a class="nav-link" href="/readyz">Readiness</a></li>
-          <li>
-            <details class="dropdown">
-              <summary>Platform</summary>
-              <div class="dropdown-menu">
-                <a class="dropdown-item" href="/">Dashboard Shell</a>
-                <a class="dropdown-item" href="/healthz">Liveness (/healthz)</a>
-                <a class="dropdown-item" href="/readyz">Readiness (/readyz)</a>
-              </div>
-            </details>
-          </li>
+          {{ if (identity).IsLoggedIn }}
+            <li><a class="nav-link" href="/dashboard">Dashboard</a></li>
+            <li>{{ (form).PostButton "Sign out" "/auth/logout" "class" "btn btn-sm" "form.class" "nav-logout-form" }}</li>
+          {{ else }}
+            <li><a class="nav-link" href="/auth/login">Sign in</a></li>
+            <li><a class="nav-link" href="/auth/register">Register</a></li>
+          {{ end }}
         </ul>
       </nav>
     </div>
