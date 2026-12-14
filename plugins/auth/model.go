@@ -227,6 +227,9 @@ func (s *UserStore) setSuperAdminByEmail(ctx context.Context, email string, gran
 	if u == nil {
 		return "", ErrUserNotFound
 	}
+	if grant && !u.IsVerified() {
+		return "", ErrEmailNotVerified
+	}
 	now := s.now().UTC().Truncate(time.Microsecond)
 	_, err = s.table.UpdateAll(ctx, map[string]any{
 		"is_super_admin": grant,

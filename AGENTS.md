@@ -23,23 +23,24 @@ Multi-tenant SaaS starter template & extractable `core.Plugin` ecosystem built o
 
 ## Repository Layout
 
-- `cmd/cake/main.go`: Single-binary CLI & server entrypoint (`cake server`, `cake dev`, `cake inspect`, `cake routes`, `cake migrations`, `cake jobs`, `cake deploy`, `cake bake`)
-- `internal/app/`: Application shell (`application.go`), extractable plugin runner interfaces (`plugins.go`), view wiring (`view.go`), `HomeController`
+- `cmd/cake/main.go`: Single-binary CLI & server entrypoint (`cake server`, `cake dev`, `cake inspect`, `cake routes`, `cake migrations`, `cake jobs`, `cake deploy`, `cake bake`, `cake admin grant-super-admin`, `cake admin revoke-super-admin`)
+- `internal/app/`: Application shell (`application.go`), extractable plugin runner interfaces (`plugins.go`), view wiring (`view.go`), `HomeController`, and SaaS-aware `deploy check` preflight (`deploy_check.go`)
 - `testutil/`: 3-DB isolated test harness (`SQLite` always, `PostgreSQL` via `GOCAKE_TEST_POSTGRES_URL`, `MySQL/MariaDB` via `GOCAKE_TEST_MYSQL_URL`), importable by plugin tests without touching `internal/`
 - `plugins/<name>/`: Extractable vertical slice plugins (`auth`, `tenancy`, `billing`, `activity`, `admin`)
 - `templates/`: Embedded base HTML layouts (`layout/default.html`, `layout/error.html`), flash elements (`element/flash/*.html`), and `Home/` views
 - `webroot/`: Embedded CSS (`webroot/css/app.css`) and SHA-256 verified vendored HTMX (`webroot/js/htmx.min.js`, `webroot/js/SHA256SUMS`, `webroot/js/README.md`)
-- `scripts/check-boundaries.sh`: Enforces vendored JS checksums (failing on any unlisted `webroot/**/*.js`), zero direct/transitive/test cross-plugin Go imports, and forbids `plugins/*` non-test packages from importing `internal/...`
+- `scripts/check-boundaries.sh`: Enforces vendored JS checksums (failing on any unlisted `webroot/**/*.js`), zero direct/transitive/test cross-plugin Go imports, forbids `plugins/*` non-test packages from importing `internal/...`, and verifies every non-admin `*scaffold.Scaffold[E]` controller sets `hasScopeQuery` and `hasAuthorize`
+- `Dockerfile`, `.dockerignore`, `.env.example`, `fly.toml`: Distroless container build (`gcr.io/distroless/static-debian12:nonroot`, entrypoint `/app/cake`), environment contract, and Fly.io multi-process configuration (`web` + `worker` + `REALTIME_BROKER=dbpoll`)
 
 ## Strict Plugin Isolation Rules
 
 Every plugin under `plugins/<name>/` is designed for independent extraction into its own Go module:
 
-1. **Fixed file set per plugin**: `plugin.go`, `ports.go`, `model.go`, `handlers.go`, `migrations.go`, `templates/` (plus `*_test.go`).
+1. **Cohesive plugin layout**: `plugin.go`, `ports.go`, `templates/` (plus `model.go`, `handlers.go`, `migrations.go` and domain-split files such as `admin_scaffold.go`, `oauth.go`, `sessions.go`, `api_tokens.go`, `provider.go`, `stripe.go`, `scoped.go`, `digest.go`, `commands.go`, `jobs.go`, and `*_test.go`).
 2. **Zero cross-plugin or internal Go imports**: `plugins/<A>` MUST NEVER import `plugins/<B>` (directly, transitively, or in tests), and non-test `plugins/<A>` packages MUST NEVER import `internal/...`. Enforced automatically by `./scripts/check-boundaries.sh` and CI.
-3. **Zero cross-plugin DB foreign keys**: store scalar IDs (`user_id`, `organization_id`, etc.) without SQL `FOREIGN KEY` constraints across plugin boundaries.
-4. **Adapt in `internal/app`**: cross-plugin orchestration and concrete dependencies are wired in `internal/app/` via `ports.go` interfaces and `core.Plugin` hooks (`MigrationsPlugin`, `TemplatesPlugin`, `ControllersPlugin`, `JobsPlugin`, `RealtimePlugin`, `routing.RoutesPlugin`, `cakehttp.MiddlewarePlugin`, `console.ConsolePlugin`, `event.EventsPlugin`).
-5. **Compile-time interface assertions**: every `Plugin` struct MUST declare compile-time interface assertions in `plugin.go` for every hook it implements (for example: `var _ app.MigrationsPlugin = (*Plugin)(nil)`, `var _ app.JobsPlugin = (*Plugin)(nil)`, `var _ app.RealtimePlugin = (*Plugin)(nil)`, `var _ routing.RoutesPlugin = (*Plugin)(nil)`).
+3. **Zero cross-plugin DB foreign keys**: store scalar IDs (`user_id`, `workspace_id`, `actor_id`, etc.) without SQL `FOREIGN KEY` constraints across plugin boundaries.
+4. **Adapt in `internal/app`**: cross-plugin orchestration and concrete dependencies are wired in `internal/app/` via `ports.go` interfaces and `core.Plugin` / `internal/app` runner hooks (`MigrationsPlugin`, `TemplatesPlugin`, `ControllersPlugin`, `JobsPlugin`, `RealtimePlugin`, `routing.RoutesPlugin`, `cakehttp.MiddlewarePlugin`, `console.ConsolePlugin`, `event.EventsPlugin`).
+5. **Compile-time interface assertions**: declare framework hook assertions (`core.Plugin`, `routing.RoutesPlugin`, `cakehttp.MiddlewarePlugin`, `console.ConsolePlugin`) in `plugin.go`, and declare `internal/app` hook assertions (`MigrationsPlugin`, `TemplatesPlugin`, `ControllersPlugin`, `JobsPlugin`, `RealtimePlugin`) in `internal/app/application.go` so `plugins/*` never import `internal/`.
 6. **Embed all plugin assets/templates**: use `//go:embed` and register via `TemplatesPlugin` (`Templates.AddPluginTemplates(name, embedFS)`) so the compiled binary never depends on disk paths.
 
 ## Migration Version Ranges & Type-Name Prefixes
@@ -59,9 +60,10 @@ All migrations register into the single unified `migrations.Source` in `internal
 
 - **Strict CSP with per-request nonces**: `cakehttp.CspMiddleware` attaches `cspScriptNonce` and sends `script-src 'self' 'nonce-...'`. NEVER add `'unsafe-eval'` or `'unsafe-inline'` for scripts.
 - **Zero Node / No Alpine.js**: use vendored `webroot/js/htmx.min.js` (SHA-256 verified), native HTML `<details>` / `<dialog>`, and `webroot/css/app.css`. Never use inline `<script>` or `onclick=` handlers.
-- **CSRF & Cross-Origin Defense**: `templates/layout/default.html` sets `<body hx-headers='{"X-CSRF-Token": "{{ .csrfToken }}"}'>`, layered behind `cakehttp.CrossOriginProtectionMiddleware` and `cakehttp.CsrfProtectionMiddleware` with exact-path `SkipCheck` hooks for signed webhook endpoints.
+- **CSRF & Cross-Origin Defense**: `templates/layout/default.html` sets `<body hx-headers='{"X-CSRF-Token": "{{ .csrfToken }}"}'>`, layered behind `cakehttp.CrossOriginProtectionMiddleware` and `cakehttp.CsrfProtectionMiddleware` with exact-path `SkipCheck` hooks for signed webhook endpoints (`/webhooks/billing`) and raw body preservation via `WithRawBodyPaths`.
 - **POST-only mutations**: state-changing browser actions MUST use `POST` (or `PUT`/`PATCH`/`DELETE`), never `GET`.
-- **Multi-tenant scoping**: tenant-owned entities and queries MUST enforce tenant isolation (e.g., `tenancy.Scoped[E]`).
+- **Multi-tenant scoping**: tenant-owned entities and non-admin scaffolds MUST enforce tenant isolation (e.g., `tenancy.Scoped[E]`); cross-tenant admin scaffolds live under `/admin/*` and enforce `admin.Plugin.RequireSuperAdmin`.
+- **Fail-closed production defaults**: when `DEBUG=false`, booting refuses missing `SECURITY_SALT` and refuses `DevBillingProvider` without Stripe credentials (`STRIPE_SECRET_KEY` + `STRIPE_WEBHOOK_SECRET`).
 - **Health & Proxies**: `/healthz` and `/readyz` run via `cakehttp.NewHealthMiddleware` with `ExposeDetails: false`; reverse proxies use `cakehttp.ParseTrustedProxies`.
 
 ## Verification Gate (Run Before Every Commit)
@@ -73,4 +75,5 @@ go build ./... && go vet ./...
 go test -race -count=1 ./...
 golangci-lint run ./...
 go run ./cmd/cake inspect --json
+go run ./cmd/cake deploy check --strict --json
 ```

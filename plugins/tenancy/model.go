@@ -443,8 +443,11 @@ func (s *Store) CreateInviteWithTxHook(
 	if wsID == "" {
 		return "", nil, ErrWorkspaceNotFound
 	}
-	if inviterID == "" {
+	if uid := strings.TrimSpace(inviterID); uid == "" {
 		return "", nil, ErrUnauthenticated
+	}
+	if _, verifyErr := s.ensureVerifiedUser(ctx, inviterID); verifyErr != nil {
+		return "", nil, verifyErr
 	}
 	normalizedEmail := NormalizeEmail(email)
 	if err := ValidateEmail(normalizedEmail); err != nil {
@@ -659,34 +662,43 @@ func (s *Store) RevokeInvite(ctx context.Context, wsID, actorUserID, inviteID st
 	})
 }
 
+func (s *Store) ensureVerifiedUser(ctx context.Context, userID string) (string, error) {
+	uid := strings.TrimSpace(userID)
+	if uid == "" {
+		return "", ErrUnauthenticated
+	}
+	if s.users == nil {
+		return "", ErrMissingUserDirectory
+	}
+	userEmail, err := s.users.EmailByID(ctx, uid)
+	if err != nil {
+		return "", err
+	}
+	normalizedUserEmail := NormalizeEmail(userEmail)
+	if normalizedUserEmail == "" {
+		return "", ErrUnauthenticated
+	}
+	verifiedID, err := s.users.IDByVerifiedEmail(ctx, normalizedUserEmail)
+	if err != nil {
+		if isUnverifiedEmailErr(err) {
+			return "", ErrEmailNotVerified
+		}
+		return "", err
+	}
+	if strings.TrimSpace(verifiedID) != uid {
+		return "", ErrEmailNotVerified
+	}
+	return normalizedUserEmail, nil
+}
+
 // AcceptInvite validates userID's verified email against rawToken's invite, marks the
 // invite accepted atomically inside a transaction, enforces SeatLimit, and grants
 // a Membership carrying the server-stored invite.Role.
 func (s *Store) AcceptInvite(ctx context.Context, userID, rawToken string) (*Workspace, *Membership, *WorkspaceInvite, error) {
 	uid := strings.TrimSpace(userID)
-	if uid == "" {
-		return nil, nil, nil, ErrUnauthenticated
-	}
-	if s.users == nil {
-		return nil, nil, nil, ErrMissingUserDirectory
-	}
-	userEmail, err := s.users.EmailByID(ctx, uid)
+	normalizedUserEmail, err := s.ensureVerifiedUser(ctx, uid)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-	normalizedUserEmail := NormalizeEmail(userEmail)
-	if normalizedUserEmail == "" {
-		return nil, nil, nil, ErrUnauthenticated
-	}
-	verifiedID, err := s.users.IDByVerifiedEmail(ctx, normalizedUserEmail)
-	if err != nil {
-		if isUnverifiedEmailErr(err) {
-			return nil, nil, nil, ErrEmailNotVerified
-		}
-		return nil, nil, nil, err
-	}
-	if strings.TrimSpace(verifiedID) != uid {
-		return nil, nil, nil, ErrEmailNotVerified
 	}
 
 	rawToken = strings.TrimSpace(rawToken)

@@ -115,3 +115,82 @@ jobs:
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf "$tmp_dir"' EXIT
           DATABASE_URL="sqlite:///$tmp_dir/inspect.sqlite" go run ./cmd/cake inspect --json | python3 -m json.tool > /dev/null
+
+  deploy:
+    name: Deploy Check & Docker Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "^1.27.0"
+          check-latest: true
+          cache: true
+
+      - name: Verify cake deploy check --strict --json
+        run: |
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          db_url="sqlite:///$tmp_dir/prod.sqlite"
+          DATABASE_URL="$db_url" go run ./cmd/cake migrations migrate --no-lock
+
+          check_json="$(
+            DEBUG=false \
+            SECURITY_SALT="a8f3e9c1b4d7025f6a8c3e1b9d4f7a2c5e8b0d3f6a9c1e4b7d0f3a6c9e2b5d8f" \
+            APP_FULL_BASE_URL="https://saas.example.com" \
+            DATABASE_URL="$db_url" \
+            MAILER_URL="smtp://user:pass@smtp.example.com:587?tls=true" \
+            MAIL_FROM="noreply@gocake.example" \
+            STRIPE_SECRET_KEY="sk_test_ci_placeholder_12345" \
+            STRIPE_WEBHOOK_SECRET="whsec_ci_placeholder_12345" \
+            STRIPE_PRICE_PRO="price_test_pro" \
+            STRIPE_PRICE_TEAM="price_test_team" \
+            TRUSTED_PROXIES="172.16.0.0/12,fdaa::/16" \
+            go run ./cmd/cake deploy check --strict --json
+          )"
+          printf '%s\n' "$check_json" | python3 -c '
+          import json, sys
+          payload = json.load(sys.stdin)
+          assert payload["ok"] is True, payload
+          assert payload["strict"] is True, payload
+          assert all(item["status"] == "pass" for item in payload["items"]), payload
+          '
+
+          set +e
+          bad_json="$(
+            DEBUG=true \
+            SECURITY_SALT="a8f3e9c1b4d7025f6a8c3e1b9d4f7a2c5e8b0d3f6a9c1e4b7d0f3a6c9e2b5d8f" \
+            APP_FULL_BASE_URL="https://saas.example.com" \
+            DATABASE_URL="$db_url" \
+            MAILER_URL="smtp://user:pass@smtp.example.com:587?tls=true" \
+            MAIL_FROM="noreply@gocake.example" \
+            STRIPE_SECRET_KEY="sk_test_ci_placeholder_12345" \
+            STRIPE_WEBHOOK_SECRET="whsec_ci_placeholder_12345" \
+            STRIPE_PRICE_PRO="price_test_pro" \
+            STRIPE_PRICE_TEAM="price_test_team" \
+            TRUSTED_PROXIES="172.16.0.0/12,fdaa::/16" \
+            go run ./cmd/cake deploy check --strict --json
+          )"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "expected cake deploy check --strict to fail when DEBUG=true" >&2
+            exit 1
+          fi
+          printf '%s\n' "$bad_json" | python3 -c '
+          import json, sys
+          payload = json.load(sys.stdin)
+          assert payload["ok"] is False, payload
+          debug_items = [i for i in payload["items"] if i["name"] == "debug"]
+          assert len(debug_items) == 1 and debug_items[0]["status"] == "fail", payload
+          '
+
+      - name: Build and smoke-test Docker image
+        run: |
+          docker build -t gocake-saas:ci .
+          docker images gocake-saas:ci
+          docker image inspect gocake-saas:ci --format 'Image size: {{.Size}} bytes'
+          docker run --rm gocake-saas:ci --help
+          docker run --rm gocake-saas:ci version
+          docker run --rm gocake-saas:ci inspect --json | python3 -m json.tool > /dev/null

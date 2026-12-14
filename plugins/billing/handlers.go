@@ -80,7 +80,10 @@ func (c *BillingController) Checkout(ctx context.Context) error {
 		return c.redirectToPortal(ctx, wsID, slug, existing.ProviderCustomerID)
 	}
 
-	baseURL := c.plugin.resolveBaseURL(c.Request())
+	baseURL := c.plugin.resolveBaseURL()
+	if baseURL == "" && !c.plugin.IsDevProvider() {
+		return ErrMissingBaseURL
+	}
 	successURL := baseURL + "/w/" + slug + "/billing?checkout=success"
 	cancelURL := baseURL + "/w/" + slug + "/billing?checkout=cancel"
 	if baseURL == "" {
@@ -257,8 +260,12 @@ func (c *BillingController) handleFreePlanSelection(ctx context.Context, wsID, s
 
 func (c *BillingController) redirectToPortal(ctx context.Context, wsID, slug, customerID string) error {
 	returnURL := "/w/" + slug + "/billing"
-	if base := c.plugin.resolveBaseURL(c.Request()); base != "" {
-		returnURL = base + returnURL
+	baseURL := c.plugin.resolveBaseURL()
+	if baseURL == "" && !c.plugin.IsDevProvider() {
+		return ErrMissingBaseURL
+	}
+	if baseURL != "" {
+		returnURL = baseURL + returnURL
 	}
 	sess, err := c.plugin.provider.CreatePortalSession(ctx, PortalRequest{
 		WorkspaceID:   wsID,

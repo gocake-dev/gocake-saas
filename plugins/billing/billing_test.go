@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html"
 	"io"
 	"log/slog"
@@ -377,6 +378,7 @@ func setupStandaloneBillingEnv(t *testing.T, dsn string, cfgMutator func(*billin
 
 	cfg := billing.Config{
 		JobQueue: queue,
+		BaseURL:  "https://billing.example.test",
 		Logger:   slog.New(slog.DiscardHandler),
 		Now: func() time.Time {
 			return time.Unix(env.now.Load(), 0).UTC()
@@ -476,15 +478,55 @@ func TestProductionConfigGuardAndStripeConfigValidation(t *testing.T) {
 		t.Fatal("expected ValidateProductionConfig(true) to reject partial Stripe config")
 	}
 
+	stripeMissingPrices := billing.New(billing.Config{
+		StripeSecretKey:     "sk_test_123",
+		StripeWebhookSecret: "whsec_test_123",
+	})
+	if stripeMissingPrices.IsDevProvider() {
+		t.Fatal("expected StripeProvider not to report IsDevProvider")
+	}
+	if err := stripeMissingPrices.ValidateProductionConfig(false); err == nil || !strings.Contains(err.Error(), "STRIPE_PRICE_PRO") {
+		t.Fatalf("expected missing STRIPE_PRICE_PRO error in ValidateProductionConfig(false), got %v", err)
+	}
+
+	stripeRawSlugPrice := billing.New(billing.Config{
+		StripeSecretKey:     "sk_test_123",
+		StripeWebhookSecret: "whsec_test_123",
+		StripePriceIDs: map[string]string{
+			billing.PlanPro:  "pro",
+			billing.PlanTeam: "price_team_123",
+		},
+	})
+	if err := stripeRawSlugPrice.ValidateProductionConfig(false); err == nil || !strings.Contains(err.Error(), "STRIPE_PRICE_PRO") {
+		t.Fatalf("expected raw-slug STRIPE_PRICE_PRO rejected, got %v", err)
+	}
+
+	stripeHTTPBase := billing.New(billing.Config{
+		StripeSecretKey:     "sk_test_123",
+		StripeWebhookSecret: "whsec_test_123",
+		StripeAPIBaseURL:    "http://attacker.example",
+		StripePriceIDs: map[string]string{
+			billing.PlanPro:  "price_pro_123",
+			billing.PlanTeam: "price_team_123",
+		},
+	})
+	if err := stripeHTTPBase.ValidateProductionConfig(false); err == nil || !strings.Contains(err.Error(), "STRIPE_API_BASE_URL") {
+		t.Fatalf("expected non-HTTPS STRIPE_API_BASE_URL rejected when DEBUG=false, got %v", err)
+	}
+
 	stripePlug := billing.New(billing.Config{
 		StripeSecretKey:     "sk_test_123",
 		StripeWebhookSecret: "whsec_test_123",
+		StripePriceIDs: map[string]string{
+			billing.PlanPro:  "price_pro_123",
+			billing.PlanTeam: "price_team_123",
+		},
 	})
 	if stripePlug.IsDevProvider() {
 		t.Fatal("expected StripeProvider not to report IsDevProvider")
 	}
 	if err := stripePlug.ValidateProductionConfig(false); err != nil {
-		t.Fatalf("ValidateProductionConfig(false) with Stripe = %v, want nil", err)
+		t.Fatalf("ValidateProductionConfig(false) with valid Stripe config = %v, want nil", err)
 	}
 }
 
@@ -1344,4 +1386,276 @@ func extractCSRFCookieOrSkip(t *testing.T, cl *http.Client, baseURL string) stri
 	}
 	t.Fatal("missing CSRF token in both HTML and cookie jar")
 	return ""
+}
+
+func TestBillingCheckoutAndPortalRequireBaseURLAndIgnoreHost3DB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		mock := newMockStripeServer(t)
+		env := setupStandaloneBillingEnv(t, dsn, func(cfg *billing.Config, _ *billingTestEnv) {
+			cfg.StripeSecretKey = "sk_test_host_guard"
+			cfg.StripeWebhookSecret = "whsec_host_guard"
+			cfg.StripeAPIBaseURL = mock.srv.URL
+			cfg.BaseURL = "https://billing.trusted.test"
+			cfg.StripePriceIDs = map[string]string{
+				billing.PlanPro:  "price_pro_test",
+				billing.PlanTeam: "price_team_test",
+			}
+		})
+
+		noJarCl := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		getReq, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/w/alpha/billing", nil)
+		getReq.Header.Set("X-Test-User", "user-alice")
+		getResp, err := noJarCl.Do(getReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bodyBytes, _ := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		csrf := extractBillingCSRF(t, string(bodyBytes))
+		csrfCookies := getResp.Cookies()
+
+		// Spoofed Host: evil.tld must be completely ignored for Stripe Checkout redirects.
+		form := url.Values{"_csrfToken": {csrf}, "plan": {billing.PlanPro}}
+		chkReq, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/w/alpha/billing/checkout", strings.NewReader(form.Encode()))
+		chkReq.Host = "evil.tld"
+		chkReq.Header.Set("X-Test-User", "user-alice")
+		chkReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for _, c := range csrfCookies {
+			chkReq.AddCookie(c)
+		}
+		chkResp, err := noJarCl.Do(chkReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chkBody, _ := io.ReadAll(chkResp.Body)
+		_ = chkResp.Body.Close()
+		if chkResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: checkout status = %d, want 302 body=%s", dialect, chkResp.StatusCode, string(chkBody))
+		}
+		mock.mu.Lock()
+		successURL := mock.lastForm.Get("success_url")
+		cancelURL := mock.lastForm.Get("cancel_url")
+		mock.mu.Unlock()
+		if !strings.HasPrefix(successURL, "https://billing.trusted.test/") || !strings.HasPrefix(cancelURL, "https://billing.trusted.test/") ||
+			strings.Contains(successURL+cancelURL, "evil.tld") {
+			t.Fatalf("%s: unsafe checkout redirect URLs: success=%q cancel=%q", dialect, successURL, cancelURL)
+		}
+
+		// Same Host guard on Stripe Portal.
+		if _, err := env.plug.Store().UpsertSubscription(context.Background(), &billing.Subscription{
+			WorkspaceID:            "ws-alpha",
+			Provider:               billing.ProviderStripe,
+			ProviderCustomerID:     "cus_host_guard",
+			ProviderSubscriptionID: "sub_host_guard",
+			PlanCode:               billing.PlanPro,
+			Status:                 billing.StatusActive,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		portalForm := url.Values{"_csrfToken": {csrf}}
+		portalReq, _ := http.NewRequest(http.MethodPost, env.srv.URL+"/w/alpha/billing/portal", strings.NewReader(portalForm.Encode()))
+		portalReq.Host = "evil.tld"
+		portalReq.Header.Set("X-Test-User", "user-alice")
+		portalReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for _, c := range csrfCookies {
+			portalReq.AddCookie(c)
+		}
+		portalResp, err := noJarCl.Do(portalReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = portalResp.Body.Close()
+		if portalResp.StatusCode != http.StatusFound {
+			t.Fatalf("%s: portal status = %d, want 302", dialect, portalResp.StatusCode)
+		}
+		mock.mu.Lock()
+		returnURL := mock.lastForm.Get("return_url")
+		mock.mu.Unlock()
+		if returnURL != "https://billing.trusted.test/w/alpha/billing" || strings.Contains(returnURL, "evil.tld") {
+			t.Fatalf("%s: unsafe portal return_url = %q", dialect, returnURL)
+		}
+	})
+
+	// Without BaseURL, Stripe checkout & portal fail closed instead of falling back to Host header.
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		mock := newMockStripeServer(t)
+		noBaseEnv := setupStandaloneBillingEnv(t, dsn, func(cfg *billing.Config, _ *billingTestEnv) {
+			cfg.StripeSecretKey = "sk_test_nobase"
+			cfg.StripeWebhookSecret = "whsec_nobase"
+			cfg.StripeAPIBaseURL = mock.srv.URL
+			cfg.BaseURL = ""
+		})
+		_ = routing.SetFullBaseURL("")
+		noJarCl := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		g2, _ := http.NewRequest(http.MethodGet, noBaseEnv.srv.URL+"/w/alpha/billing", nil)
+		g2.Header.Set("X-Test-User", "user-alice")
+		r2, err := noJarCl.Do(g2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, _ := io.ReadAll(r2.Body)
+		_ = r2.Body.Close()
+		csrf2 := extractBillingCSRF(t, string(b2))
+
+		c2Form := url.Values{"_csrfToken": {csrf2}, "plan": {billing.PlanPro}}
+		c2Req, _ := http.NewRequest(http.MethodPost, noBaseEnv.srv.URL+"/w/alpha/billing/checkout", strings.NewReader(c2Form.Encode()))
+		c2Req.Host = "evil.tld"
+		c2Req.Header.Set("X-Test-User", "user-alice")
+		c2Req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for _, c := range r2.Cookies() {
+			c2Req.AddCookie(c)
+		}
+		c2Resp, err := noJarCl.Do(c2Req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c2Resp.Body.Close()
+		if c2Resp.StatusCode == http.StatusFound || strings.Contains(c2Resp.Header.Get("Location"), "evil.tld") {
+			t.Fatalf("%s: missing BaseURL must fail closed instead of redirecting via Host header (status=%d loc=%q)",
+				dialect, c2Resp.StatusCode, c2Resp.Header.Get("Location"))
+		}
+	})
+}
+
+func TestWebhookRetryBudgetAndRedeliveryRecovery3DB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		mock := newMockStripeServer(t)
+		const webhookSecret = "whsec_redelivery_recovery"
+		env := setupStandaloneBillingEnv(t, dsn, func(cfg *billing.Config, _ *billingTestEnv) {
+			cfg.StripeSecretKey = "sk_test_redelivery"
+			cfg.StripeWebhookSecret = webhookSecret
+			cfg.StripeAPIBaseURL = mock.srv.URL
+			cfg.StripePriceIDs = map[string]string{
+				billing.PlanPro:  "price_pro_test",
+				billing.PlanTeam: "price_team_test",
+			}
+		})
+		ctx := context.Background()
+		now := time.Unix(env.now.Load(), 0).UTC()
+
+		postSignedWebhook := func(raw []byte) string {
+			t.Helper()
+			req, err := http.NewRequest(http.MethodPost, env.srv.URL+billing.WebhookPath, bytes.NewReader(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Stripe-Signature", billing.SignWebhookPayload(webhookSecret, raw, now))
+			resp, err := env.srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("%s: POST webhook: %v", dialect, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: POST webhook status = %d body=%s", dialect, resp.StatusCode, string(body))
+			}
+			return string(body)
+		}
+
+		// Simulate transient Stripe API 502 on initial delivery.
+		mock.setFailStatusCode(http.StatusBadGateway)
+		mock.setSubscriptionForID(billing.ProviderSubscription{
+			ID:          "sub_redeliver_1",
+			CustomerID:  "cus_redeliver_1",
+			WorkspaceID: "ws-alpha",
+			PlanCode:    billing.PlanPro,
+			PriceID:     "price_pro_test",
+			Status:      billing.StatusActive,
+		})
+
+		rawEvent := []byte(`{"id":"evt_redeliver_1","type":"customer.subscription.updated","data":{"object":{"id":"sub_redeliver_1","object":"subscription","customer":"cus_redeliver_1","status":"active","metadata":{"workspace_id":"ws-alpha","plan_code":"pro"}}}}`)
+		firstResp := postSignedWebhook(rawEvent)
+		if strings.Contains(firstResp, `"duplicate":true`) {
+			t.Fatalf("%s: initial delivery reported duplicate: %s", dialect, firstResp)
+		}
+
+		// Verify retry budget is >= 10 attempts (WebhookMaxAttempts).
+		qi := env.conn.QuoteIdentifier
+		jobQuery := fmt.Sprintf("SELECT %s, %s, %s FROM %s WHERE %s = ? ORDER BY %s DESC",
+			qi("id"), qi("max_attempts"), qi("state"), qi(jobs.DefaultTable), qi("kind"), qi("id"))
+		var (
+			jobID       int64
+			maxAttempts int
+			state       string
+		)
+		rows, err := env.conn.Query(ctx, jobQuery, billing.WebhookProcessJobKind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows.Next() {
+			_ = rows.Scan(&jobID, &maxAttempts, &state)
+		}
+		_ = rows.Close()
+		if maxAttempts != billing.WebhookMaxAttempts || maxAttempts < 10 {
+			t.Fatalf("%s: webhook job max_attempts = %d, want %d (>= 10)", dialect, maxAttempts, billing.WebhookMaxAttempts)
+		}
+
+		// Exhaust all attempts while Stripe returns 502 so the job reaches dead state
+		// with billing_events.processed_at still NULL.
+		workerClock := time.Now().UTC()
+		for attempt := 0; attempt < billing.WebhookMaxAttempts; attempt++ {
+			workerClock = workerClock.Add(2 * time.Hour)
+			if _, runErr := jobs.RunAllPending(ctx, env.conn, env.reg, jobs.WithWorkerClock(func() time.Time { return workerClock })); runErr != nil {
+				t.Fatalf("%s: RunAllPending attempt %d: %v", dialect, attempt+1, runErr)
+			}
+		}
+		deadJob, err := env.queue.Get(ctx, jobID)
+		if err != nil || deadJob.State != jobs.StateDead {
+			t.Fatalf("%s: expected exhausted job to be dead, got state=%q err=%v", dialect, deadJob.State, err)
+		}
+		if ev, evErr := env.plug.Store().FindBillingEventByEventID(ctx, "evt_redeliver_1"); evErr != nil || ev == nil || ev.ProcessedAt != nil {
+			t.Fatalf("%s: processed_at must stay NULL after dead job, got (%+v, %v)", dialect, ev, evErr)
+		}
+
+		// Redelivery while first retryable/active job is NOT active (dead) + Stripe recovered:
+		// MUST return 200 and re-enqueue a new job that processes the upgrade!
+		mock.setFailStatusCode(0)
+		redeliverResp := postSignedWebhook(rawEvent)
+		if !strings.Contains(redeliverResp, `"received":true`) {
+			t.Fatalf("%s: redelivery response = %s", dialect, redeliverResp)
+		}
+		if processed, runErr := jobs.RunAllPending(ctx, env.conn, env.reg); runErr != nil || processed != 1 {
+			t.Fatalf("%s: RunAllPending after redelivery = (%d, %v), want (1, nil)", dialect, processed, runErr)
+		}
+		if limit, limErr := env.plug.SeatLimit(ctx, "ws-alpha"); limErr != nil || limit != billing.DefaultProSeats {
+			t.Fatalf("%s: SeatLimit after redelivery recovery = (%d, %v), want 25", dialect, limit, limErr)
+		}
+		if ev, evErr := env.plug.Store().FindBillingEventByEventID(ctx, "evt_redeliver_1"); evErr != nil || ev == nil || ev.ProcessedAt == nil {
+			t.Fatalf("%s: evt_redeliver_1 must be marked processed after redelivery, got (%+v, %v)", dialect, ev, evErr)
+		}
+
+		// Subsequent redelivery AFTER processed_at IS NOT NULL must be an idempotent no-op (0 jobs enqueued).
+		var beforeJobs int
+		cntRows, err := env.conn.Query(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s = ?", qi(jobs.DefaultTable), qi("kind")), billing.WebhookProcessJobKind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cntRows.Next() {
+			_ = cntRows.Scan(&beforeJobs)
+		}
+		_ = cntRows.Close()
+
+		postSignedWebhook(rawEvent)
+		var afterJobs int
+		cntRows2, err := env.conn.Query(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s = ?", qi(jobs.DefaultTable), qi("kind")), billing.WebhookProcessJobKind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cntRows2.Next() {
+			_ = cntRows2.Scan(&afterJobs)
+		}
+		_ = cntRows2.Close()
+		if afterJobs != beforeJobs {
+			t.Fatalf("%s: post-processed duplicate webhook enqueued %d extra job(s)", dialect, afterJobs-beforeJobs)
+		}
+	})
 }

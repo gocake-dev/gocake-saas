@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gocake-dev/gocake/authentication"
 	"github.com/gocake-dev/gocake/cakeerror"
@@ -21,6 +24,7 @@ import (
 	"github.com/gocake-dev/gocake/core"
 	"github.com/gocake-dev/gocake/database"
 	"github.com/gocake-dev/gocake/datasource"
+	"github.com/gocake-dev/gocake/deploy"
 	"github.com/gocake-dev/gocake/event"
 	"github.com/gocake-dev/gocake/jobs"
 	"github.com/gocake-dev/gocake/mailer"
@@ -47,6 +51,8 @@ const (
 	realtimeEventsMigrationID    = int64(20260103000000)
 	defaultTrustedProxyLookups   = "TRUSTED_PROXIES"
 	defaultDevEmbeddedWorkerFlag = "EMBEDDED_WORKER"
+	defaultAuthRateLimit         = 20
+	defaultAuthRateLimitWindow   = time.Minute
 )
 
 // Option configures an Application constructed by New.
@@ -193,11 +199,39 @@ func WithAllowDevBillingInProd() Option {
 	}
 }
 
+// WithDeployCheckMode configures Bootstrap and Console for `cake deploy check`
+// so invalid/unset production environment variables are reported in the
+// structured CheckReport rather than aborting Bootstrap prematurely.
+func WithDeployCheckMode() Option {
+	return func(a *Application) {
+		a.deployCheckMode = true
+	}
+}
+
 // WithRawBodyPaths registers exact request paths that bypass BodyParserMiddleware
 // so raw request bytes remain intact for cryptographic webhook signature verification.
 func WithRawBodyPaths(paths ...string) Option {
 	return func(a *Application) {
 		a.AddRawBodyPaths(paths...)
+	}
+}
+
+// WithAuthRateLimit configures the per-IP/route rate limiter on authentication
+// POST endpoints (login, register, forgot-password, reset-password,
+// resend-verification). Passing limit < 0 disables auth rate limiting; zero
+// values use defaults (20 requests per minute).
+func WithAuthRateLimit(limit int, window time.Duration) Option {
+	return func(a *Application) {
+		if limit < 0 {
+			a.authRateLimitDisabled = true
+			return
+		}
+		if limit > 0 {
+			a.authRateLimit = limit
+		}
+		if window > 0 {
+			a.authRateWindow = window
+		}
 	}
 }
 
@@ -215,6 +249,7 @@ type Application struct {
 	transportFactory *mailer.TransportFactoryStore
 	mailerTransport  mailer.Transport
 	customMailer     bool
+	mailerConfigErr  error
 
 	securitySalt          string
 	customSalt            bool
@@ -233,6 +268,7 @@ type Application struct {
 	adminConfig           *admin.Config
 	adminPlugin           *admin.Plugin
 	allowDevBillingInProd bool
+	deployCheckMode       bool
 
 	jobRegistry  *jobs.Registry
 	jobConn      *database.Connection
@@ -244,10 +280,14 @@ type Application struct {
 	useDBPoll  bool
 	dbPollOpts []realtime.DBPollOption
 
-	csrfExemptPaths map[string]bool
-	rawBodyPaths    map[string]bool
-	trustedOrigins  []string
-	crossOriginMW   *cakehttp.CrossOriginProtectionMiddleware
+	csrfExemptPaths       map[string]bool
+	rawBodyPaths          map[string]bool
+	trustedOrigins        []string
+	crossOriginMW         *cakehttp.CrossOriginProtectionMiddleware
+	authRateLimitDisabled bool
+	authRateLimit         int
+	authRateWindow        time.Duration
+	authRateLimitMW       *cakehttp.RateLimitMiddleware
 
 	pendingPlugins   []core.Plugin
 	wiredBootstrap   map[string]bool
@@ -311,6 +351,12 @@ var (
 // New constructs an Application with embedded assets, embedded templates,
 // default Home routing, framework migrations, job registry, and optional plugins.
 func New(opts ...Option) (*Application, error) {
+	return NewWithContext(context.Background(), opts...)
+}
+
+// NewWithContext constructs an Application like New while propagating ctx
+// through production configuration checks.
+func NewWithContext(ctx context.Context, opts ...Option) (*Application, error) {
 	view.RegisterViewClass("App", appHTMLView{})
 	registerSaasTemplateSet()
 
@@ -323,7 +369,7 @@ func New(opts ...Option) (*Application, error) {
 	controllers := controller.NewFactory().SetTemplates(tmpl)
 
 	app := &Application{
-		BaseApplication:  cakehttp.NewBaseApplication("", nil, controllers),
+		BaseApplication:  cakehttp.NewBaseApplication("", nil, impersonatorAwareHandler{controllers: controllers}),
 		appName:          defaultAppName,
 		debug:            debug,
 		logger:           slog.Default(),
@@ -355,7 +401,7 @@ func New(opts ...Option) (*Application, error) {
 	}
 
 	if !app.allowMissingSalt {
-		if err := app.ensureSecuritySaltConfigured(); err != nil {
+		if err := app.ensureSecuritySaltConfigured(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -365,6 +411,12 @@ func New(opts ...Option) (*Application, error) {
 		return nil, err
 	}
 	app.crossOriginMW = crossOrigin
+
+	authRL, err := app.buildAuthRateLimitMiddleware()
+	if err != nil {
+		return nil, err
+	}
+	app.authRateLimitMW = authRL
 
 	controllers.Register("Home", func() controller.Controller {
 		return &HomeController{AppName: app.appName}
@@ -426,6 +478,9 @@ func (a *Application) mountDefaultAuthPlugin() error {
 	if cfg.FromName == "" {
 		cfg.FromName = a.appName
 	}
+	if strings.TrimSpace(cfg.FromEmail) == "" {
+		cfg.FromEmail = strings.TrimSpace(os.Getenv("MAIL_FROM"))
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = a.logger
 	}
@@ -475,6 +530,9 @@ func (a *Application) mountDefaultTenancyPlugin() error {
 	}
 	if cfg.FromName == "" {
 		cfg.FromName = a.appName
+	}
+	if strings.TrimSpace(cfg.FromEmail) == "" {
+		cfg.FromEmail = strings.TrimSpace(os.Getenv("MAIL_FROM"))
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = a.logger
@@ -537,6 +595,9 @@ func (a *Application) mountDefaultActivityPlugin() error {
 	}
 	if cfg.FromName == "" {
 		cfg.FromName = a.appName
+	}
+	if strings.TrimSpace(cfg.FromEmail) == "" {
+		cfg.FromEmail = strings.TrimSpace(os.Getenv("MAIL_FROM"))
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = a.logger
@@ -943,12 +1004,32 @@ func (a *Application) Admin() *admin.Plugin {
 	return a.adminPlugin
 }
 
+func withImpersonatorMeta(ctx context.Context, meta map[string]any) map[string]any {
+	impID, ok := admin.ImpersonatorIDFromContext(ctx)
+	if !ok || impID == "" {
+		return meta
+	}
+	out := make(map[string]any, len(meta)+1)
+	for k, v := range meta {
+		out[k] = v
+	}
+	if _, exists := out["impersonator_id"]; !exists {
+		out["impersonator_id"] = impID
+	}
+	return out
+}
+
 func (a *Application) recordAdminAudit(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
+	enriched := withImpersonatorMeta(ctx, meta)
 	a.logger.InfoContext(ctx, "admin audit event", "verb", verb, "actor_id", actorID, "object", object)
-	if a.activityPlugin == nil || strings.TrimSpace(wsID) == "" {
+	if a.activityPlugin == nil {
 		return nil
 	}
-	return a.activityPlugin.Record(ctx, wsID, actorID, verb, object, meta)
+	targetWS := strings.TrimSpace(wsID)
+	if targetWS == "" {
+		targetWS = activity.SystemWorkspaceID
+	}
+	return a.activityPlugin.Record(ctx, targetWS, actorID, verb, object, enriched)
 }
 
 // Auth returns the mounted authentication plugin instance, or nil if replaced
@@ -979,7 +1060,7 @@ func (a *Application) recordTenancyAudit(ctx context.Context, wsID, actorID, ver
 	if a.activityPlugin == nil {
 		return nil
 	}
-	return a.activityPlugin.Record(ctx, wsID, actorID, verb, object, meta)
+	return a.activityPlugin.Record(ctx, wsID, actorID, verb, object, withImpersonatorMeta(ctx, meta))
 }
 
 func (a *Application) recordAuthAudit(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
@@ -992,7 +1073,7 @@ func (a *Application) recordAuthAudit(ctx context.Context, wsID, actorID, verb, 
 	if strings.TrimSpace(wsID) == "" {
 		return nil
 	}
-	return a.activityPlugin.Record(ctx, wsID, actorID, verb, object, meta)
+	return a.activityPlugin.Record(ctx, wsID, actorID, verb, object, withImpersonatorMeta(ctx, meta))
 }
 
 func (a *Application) workspaceDigestTargets(ctx context.Context) ([]activity.DigestWorkspace, error) {
@@ -1097,7 +1178,7 @@ func (a *Application) AddRawBodyPaths(paths ...string) {
 }
 
 func (a *Application) ensureBillingConfigured() error {
-	if a.billingPlugin == nil {
+	if a.billingPlugin == nil || a.deployCheckMode {
 		return nil
 	}
 	if a.allowDevBillingInProd {
@@ -1189,6 +1270,9 @@ func (a *Application) ServerConfig() (cakehttp.ServerConfig, error) {
 	if a.sessionHandler != nil {
 		cfg.Session.Handler = a.sessionHandler
 	}
+	if a.shouldSecureCSRFCookie() {
+		cfg.Session.Secure = true
+	}
 	return cfg, nil
 }
 
@@ -1197,7 +1281,7 @@ func (a *Application) ServerConfig() (cakehttp.ServerConfig, error) {
 // Realtime hub initialization is intentionally deferred to InitRealtime so CLI
 // commands such as `cake migrations migrate` can run against a fresh database.
 func (a *Application) Bootstrap(ctx context.Context) error {
-	salt, err := a.resolveSecuritySalt()
+	salt, err := a.resolveSecuritySalt(ctx)
 	if err != nil {
 		return err
 	}
@@ -1214,9 +1298,12 @@ func (a *Application) Bootstrap(ctx context.Context) error {
 		}
 	}
 	if err := routing.SetFullBaseURL(baseURL); err != nil {
-		return fmt.Errorf("%s: %w", baseURLEnv, err)
+		if !a.deployCheckMode {
+			return fmt.Errorf("%s: %w", baseURLEnv, err)
+		}
+	} else {
+		a.fullBaseURL = baseURL
 	}
-	a.fullBaseURL = baseURL
 
 	if err := a.configureDatabase(); err != nil {
 		return err
@@ -1236,6 +1323,9 @@ func (a *Application) Bootstrap(ctx context.Context) error {
 	}
 
 	a.wireStaticPluginHooks()
+	if a.deployCheckMode {
+		return nil
+	}
 	return a.initJobHandles()
 }
 
@@ -1275,13 +1365,16 @@ func (a *Application) PluginBootstrap(ctx context.Context) error {
 	return a.initJobs()
 }
 
+func (a *Application) shouldUseDBPoll() bool {
+	return a.useDBPoll || strings.EqualFold(strings.TrimSpace(os.Getenv("REALTIME_BROKER")), "dbpoll")
+}
+
 // InitRealtime initializes the realtime Hub (using DBPollBroker when configured
 // via WithDBPollBroker or REALTIME_BROKER=dbpoll, otherwise MemoryBroker) and
 // runs RegisterRealtime hooks for loaded plugins.
 func (a *Application) InitRealtime(ctx context.Context) error {
 	if a.hub == nil {
-		useDBPoll := a.useDBPoll || strings.EqualFold(strings.TrimSpace(os.Getenv("REALTIME_BROKER")), "dbpoll")
-		if useDBPoll {
+		if a.shouldUseDBPoll() {
 			conn, err := a.dbConnection()
 			if err != nil {
 				return err
@@ -1303,18 +1396,53 @@ func (a *Application) hasDevSaltFallback() bool {
 	return a.debug || strings.TrimSpace(os.Getenv("GOCAKE_DEV_PORT")) != ""
 }
 
-func (a *Application) ensureSecuritySaltConfigured() error {
-	if a.customSalt || strings.TrimSpace(os.Getenv("SECURITY_SALT")) != "" || a.hasDevSaltFallback() {
-		return nil
+func (a *Application) validateSecuritySalt(ctx context.Context, salt string) error {
+	trimmed := strings.TrimSpace(salt)
+	if trimmed == "" {
+		return errors.New("security salt: SECURITY_SALT must be set when DEBUG is false")
 	}
-	return errors.New("security salt: SECURITY_SALT must be set when DEBUG is false")
+	report := deploy.Check(ctx, deploy.CheckOptions{
+		LookupEnv: func(key string) (string, bool) {
+			if key == "SECURITY_SALT" {
+				return trimmed, true
+			}
+			return "", false
+		},
+		PingDB:            func(context.Context) error { return nil },
+		PendingMigrations: func(context.Context) ([]string, error) { return nil, nil },
+	})
+	if item, ok := report.Find("security_salt"); ok && item.Status != deploy.StatusPass {
+		return fmt.Errorf("security salt: %s", item.Message)
+	}
+	return nil
 }
 
-func (a *Application) resolveSecuritySalt() (string, error) {
+func (a *Application) ensureSecuritySaltConfigured(ctx context.Context) error {
+	if a.hasDevSaltFallback() {
+		return nil
+	}
+	salt := strings.TrimSpace(os.Getenv("SECURITY_SALT"))
 	if a.customSalt {
+		salt = a.securitySalt
+	}
+	return a.validateSecuritySalt(ctx, salt)
+}
+
+func (a *Application) resolveSecuritySalt(ctx context.Context) (string, error) {
+	if a.customSalt {
+		if !a.hasDevSaltFallback() && !a.allowMissingSalt {
+			if err := a.validateSecuritySalt(ctx, a.securitySalt); err != nil {
+				return "", err
+			}
+		}
 		return a.securitySalt, nil
 	}
 	if env := strings.TrimSpace(os.Getenv("SECURITY_SALT")); env != "" {
+		if !a.hasDevSaltFallback() && !a.allowMissingSalt {
+			if err := a.validateSecuritySalt(ctx, env); err != nil {
+				return "", err
+			}
+		}
 		return env, nil
 	}
 	if a.hasDevSaltFallback() {
@@ -1337,12 +1465,75 @@ func (a *Application) buildCrossOriginMiddleware() (*cakehttp.CrossOriginProtect
 	})
 }
 
+func (a *Application) buildAuthRateLimitMiddleware() (*cakehttp.RateLimitMiddleware, error) {
+	if a.authRateLimitDisabled {
+		return nil, nil
+	}
+	limit := a.authRateLimit
+	if limit <= 0 {
+		limit = defaultAuthRateLimit
+	}
+	win := a.authRateWindow
+	if win <= 0 {
+		win = defaultAuthRateLimitWindow
+	}
+	return cakehttp.NewRateLimitMiddleware(cakehttp.RateLimitConfig{
+		Limit:      limit,
+		Window:     win,
+		Identifier: []string{cakehttp.RateLimitByIP, cakehttp.RateLimitByRoute},
+		IPHeader:   []string{cakehttp.ClientIPAddr},
+		Message:    "Too many authentication attempts. Please try again later.",
+		SkipCheck: func(req *cakehttp.ServerRequest) bool {
+			return !isRateLimitedAuthPost(req)
+		},
+	})
+}
+
+func isRateLimitedAuthPost(req *cakehttp.ServerRequest) bool {
+	if req == nil || req.IsMethod(http.MethodGet, http.MethodHead, http.MethodOptions) {
+		return false
+	}
+	if rp, ok := routing.RequestParams(req); ok && rp != nil {
+		if strings.EqualFold(rp.Controller, "Auth") {
+			switch strings.ToLower(strings.TrimSpace(rp.Action)) {
+			case "login", "register", "forgotpassword", "resetpassword", "resendverification":
+				return true
+			}
+		}
+		if isAuthRateLimitPath(rp.MatchedRoute) {
+			return true
+		}
+	}
+	return isAuthRateLimitPath(req.Path())
+}
+
+func isAuthRateLimitPath(p string) bool {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return false
+	}
+	clean := path.Clean("/" + strings.TrimPrefix(strings.ToLower(trimmed), "/"))
+	switch clean {
+	case "/auth/login",
+		"/auth/register",
+		"/auth/forgot-password",
+		"/auth/reset-password",
+		"/auth/resend-verification":
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *Application) configureDatabase() error {
-	if slices.Contains(datasource.Configured(), "default") {
+	if a.deployCheckMode || slices.Contains(datasource.Configured(), "default") {
 		return nil
 	}
-	dsn := os.Getenv("DATABASE_URL")
+	dsn := strings.TrimSpace(os.Getenv("DATABASE_URL"))
 	if dsn == "" {
+		if !a.debug && !a.hasDevSaltFallback() && !a.allowMissingSalt {
+			return errors.New("DATABASE_URL must be set when DEBUG is false")
+		}
 		tmpDir, err := filepath.Abs("tmp")
 		if err != nil {
 			return err
@@ -1363,7 +1554,23 @@ func (a *Application) configureDatabase() error {
 	return nil
 }
 
+func validateMailerDSN(mailURL string) error {
+	trimmed := strings.TrimSpace(mailURL)
+	if trimmed == "" {
+		return errors.New("MAILER_URL: URL is empty")
+	}
+	tf := mailer.NewTransportFactoryStore()
+	if err := tf.SetConfig("default", trimmed); err != nil {
+		return fmt.Errorf("MAILER_URL: %w", err)
+	}
+	if _, err := tf.Get("default"); err != nil {
+		return fmt.Errorf("MAILER_URL: %w", err)
+	}
+	return nil
+}
+
 func (a *Application) configureMailer() error {
+	a.mailerConfigErr = nil
 	if a.customMailer && a.mailerTransport != nil {
 		a.transportFactory.Drop("default")
 		return a.transportFactory.SetConfig("default", a.mailerTransport)
@@ -1372,10 +1579,18 @@ func (a *Application) configureMailer() error {
 	if mailURL := strings.TrimSpace(os.Getenv("MAILER_URL")); mailURL != "" {
 		a.transportFactory.Drop("default")
 		if err := a.transportFactory.SetConfig("default", mailURL); err != nil {
+			if a.deployCheckMode {
+				a.mailerConfigErr = fmt.Errorf("MAILER_URL: %w", err)
+				return nil
+			}
 			return fmt.Errorf("MAILER_URL: %w", err)
 		}
 		tr, err := a.transportFactory.Get("default")
 		if err != nil {
+			if a.deployCheckMode {
+				a.mailerConfigErr = fmt.Errorf("MAILER_URL: %w", err)
+				return nil
+			}
 			return fmt.Errorf("MAILER_URL: %w", err)
 		}
 		a.mailerTransport = tr
@@ -1389,6 +1604,78 @@ func (a *Application) configureMailer() error {
 	}
 	a.mailerTransport = tr
 	return nil
+}
+
+func (a *Application) validateProductionBootConfig(ctx context.Context) error {
+	if a.debug {
+		return nil
+	}
+	if err := a.ensureSecuritySaltConfigured(ctx); err != nil {
+		return err
+	}
+	dsn := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dsn == "" {
+		return errors.New("DATABASE_URL must be set when DEBUG is false")
+	}
+	if _, err := datasource.ParseDSN(dsn); err != nil {
+		return fmt.Errorf("DATABASE_URL: %w", err)
+	}
+
+	baseURL := strings.TrimSpace(os.Getenv("APP_FULL_BASE_URL"))
+	baseKey := "APP_FULL_BASE_URL"
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(os.Getenv("APP_BASE_URL"))
+		baseKey = "APP_BASE_URL"
+	}
+	if baseURL == "" {
+		return errors.New("APP_FULL_BASE_URL (or APP_BASE_URL) must be set to an https:// URL when DEBUG is false")
+	}
+
+	var mailURL string
+	if a.customMailer && a.mailerTransport != nil {
+		switch a.mailerTransport.(type) {
+		case *mailer.DebugTransport:
+			return errors.New("MAILER_URL must not use debug transport when DEBUG is false")
+		case *mailer.MemoryTransport:
+			return errors.New("MAILER_URL must not use memory transport when DEBUG is false")
+		}
+		mailURL = "custom"
+	} else {
+		mailURL = strings.TrimSpace(os.Getenv("MAILER_URL"))
+		if mailURL == "" {
+			return errors.New("MAILER_URL must be set to a delivery transport (e.g. smtp://, resend://) when DEBUG is false")
+		}
+		if err := validateMailerDSN(mailURL); err != nil {
+			return err
+		}
+	}
+
+	report := deploy.Check(ctx, deploy.CheckOptions{
+		Strict:          true,
+		MailerTransport: mailURL,
+		LookupEnv: func(key string) (string, bool) {
+			switch key {
+			case "APP_FULL_BASE_URL":
+				return baseURL, baseURL != ""
+			case "MAILER_URL":
+				if mailURL == "custom" {
+					return "", false
+				}
+				return mailURL, mailURL != ""
+			default:
+				return os.LookupEnv(key)
+			}
+		},
+		PingDB:            func(context.Context) error { return nil },
+		PendingMigrations: func(context.Context) ([]string, error) { return nil, nil },
+	})
+	if item, ok := report.Find("app_full_base_url"); ok && item.Status != deploy.StatusPass {
+		return fmt.Errorf("%s: %s", baseKey, item.Message)
+	}
+	if item, ok := report.Find("mailer_transport"); ok && item.Status != deploy.StatusPass {
+		return fmt.Errorf("MAILER_URL: %s", item.Message)
+	}
+	return a.ensureBillingConfigured()
 }
 
 func (a *Application) wireStaticPluginHooks() {
@@ -1475,8 +1762,10 @@ func (a *Application) Console(commands *console.CommandCollection) *console.Comm
 		a.wiredBootstrap[p.Name()] = true
 	}
 	a.wireStaticPluginHooks()
-	if err := a.initJobs(); err != nil {
-		a.logger.Error("failed to initialize jobs during console setup", "error", err)
+	if !a.deployCheckMode {
+		if err := a.initJobs(); err != nil {
+			a.logger.Error("failed to initialize jobs during console setup", "error", err)
+		}
 	}
 	command.AddDefaultCommands(commands, a, a.routes, a.migrations)
 	var conn *database.Connection
@@ -1484,6 +1773,11 @@ func (a *Application) Console(commands *console.CommandCollection) *console.Comm
 		conn, _ = a.dbConnection()
 	}
 	command.AddJobsCommands(commands, conn, a.jobRegistry, a.jobScheduler)
+	commands.Add("jobs work", &jobsWorkCommand{
+		app:  a,
+		work: jobs.NewWorkCommand(conn, a.jobRegistry, a.jobScheduler),
+	})
+	commands.Add("deploy check", &deployCheckCommand{app: a})
 	commands.Add("server", &serverCommand{
 		app: a,
 		srv: command.NewServerCommand(a),
@@ -1552,6 +1846,17 @@ func (a *Application) Middleware(queue *cakehttp.MiddlewareQueue) *cakehttp.Midd
 			NoSniff().
 			SetXFrameOptions(cakehttp.FrameSameOrigin, "").
 			SetReferrerPolicy(cakehttp.ReferrerStrictOriginWhenCrossOrigin),
+	}
+	if !a.debug {
+		middlewares = append(middlewares, cakehttp.MiddlewareFunc(func(req *cakehttp.ServerRequest, next cakehttp.Handler) (*cakehttp.Response, error) {
+			resp, err := next.Handle(req)
+			if resp != nil {
+				resp.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+			}
+			return resp, err
+		}))
+	}
+	middlewares = append(middlewares,
 		csp,
 		cakeerror.NewMiddleware(cakeerror.Config{
 			Templates: a.templates,
@@ -1560,7 +1865,7 @@ func (a *Application) Middleware(queue *cakehttp.MiddlewareQueue) *cakehttp.Midd
 		}),
 		routing.NewAssetMiddleware(webroot.FS, routing.AssetOptions{}),
 		bodyParserMW,
-	}
+	)
 	if crossOriginMW != nil {
 		middlewares = append(middlewares, crossOriginMW)
 	}
@@ -1568,6 +1873,9 @@ func (a *Application) Middleware(queue *cakehttp.MiddlewareQueue) *cakehttp.Midd
 		csrf,
 		routing.NewRoutingMiddleware(a.routes),
 	)
+	if a.authRateLimitMW != nil {
+		middlewares = append(middlewares, a.authRateLimitMW)
+	}
 	return queue.Add(middlewares...)
 }
 
@@ -1655,11 +1963,7 @@ func (c *serverCommand) Execute(ctx context.Context, args *console.Arguments, io
 		io.Error(fmt.Sprintf("Invalid port `%s`: it must be a number from 0 to 65535.", portArg))
 		return console.CodeError, nil
 	}
-	if err := c.app.ensureSecuritySaltConfigured(); err != nil {
-		io.Error(err.Error())
-		return console.CodeError, err
-	}
-	if err := c.app.ensureBillingConfigured(); err != nil {
+	if err := c.app.validateProductionBootConfig(ctx); err != nil {
 		io.Error(err.Error())
 		return console.CodeError, err
 	}
@@ -1727,4 +2031,48 @@ func (c *serverCommand) Execute(ctx context.Context, args *console.Arguments, io
 		return console.CodeError, closeErr
 	}
 	return console.CodeSuccess, nil
+}
+
+type jobsWorkCommand struct {
+	console.BaseCommand
+	app  *Application
+	work *jobs.WorkCommand
+}
+
+func (c *jobsWorkCommand) Description() string { return c.work.Description() }
+
+func (c *jobsWorkCommand) BuildOptionParser(p *console.OptionParser) *console.OptionParser {
+	return c.work.BuildOptionParser(p)
+}
+
+func (c *jobsWorkCommand) Execute(ctx context.Context, args *console.Arguments, io *console.ConsoleIo) (int, error) {
+	if !c.app.debug && !c.app.allowDevBillingInProd {
+		if err := c.app.validateProductionBootConfig(ctx); err != nil {
+			io.Error(err.Error())
+			return console.CodeError, err
+		}
+	}
+	if c.app.shouldUseDBPoll() {
+		if err := c.app.InitRealtime(ctx); err != nil {
+			io.Error(err.Error())
+			return console.CodeError, err
+		}
+	}
+	return c.work.Execute(ctx, args, io)
+}
+
+type impersonatorAwareHandler struct {
+	controllers *controller.Factory
+}
+
+func (h impersonatorAwareHandler) Handle(req *cakehttp.ServerRequest) (*cakehttp.Response, error) {
+	ctrl, err := h.controllers.Create(req)
+	if err != nil {
+		return nil, err
+	}
+	ctx := req.Context()
+	if impID, ok := admin.ImpersonatorIDFromRequest(req); ok {
+		ctx = admin.WithImpersonatorID(ctx, impID)
+	}
+	return controller.Invoke(ctx, ctrl)
 }

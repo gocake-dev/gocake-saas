@@ -118,6 +118,10 @@ type Config struct {
 
 type adminUserContextKey struct{}
 
+type impersonatorContextKey struct{}
+
+const impersonatorRequestAttr = "admin.impersonator_id"
+
 // WithUserID stores userID in ctx so downstream admin checks (including
 // scaffold Authorize callbacks) can resolve the acting user.
 func WithUserID(ctx context.Context, userID string) context.Context {
@@ -125,6 +129,51 @@ func WithUserID(ctx context.Context, userID string) context.Context {
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, adminUserContextKey{}, strings.TrimSpace(userID))
+}
+
+// WithImpersonatorID stores the real super-admin impersonator's user ID in ctx
+// while servicing an impersonated session request.
+func WithImpersonatorID(ctx context.Context, impersonatorID string) context.Context {
+	trimmed := strings.TrimSpace(impersonatorID)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, impersonatorContextKey{}, trimmed)
+}
+
+// ImpersonatorIDFromContext retrieves the real super-admin impersonator's user
+// ID from ctx when the request is executing under active admin impersonation.
+func ImpersonatorIDFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	return normalizeUserID(ctx.Value(impersonatorContextKey{}))
+}
+
+// WithImpersonatorRequest attaches impersonatorID onto req as a request attribute.
+func WithImpersonatorRequest(req *cakehttp.ServerRequest, impersonatorID string) *cakehttp.ServerRequest {
+	if req == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(impersonatorID)
+	if trimmed == "" {
+		return req.WithoutAttribute(impersonatorRequestAttr)
+	}
+	return req.WithAttribute(impersonatorRequestAttr, trimmed)
+}
+
+// ImpersonatorIDFromRequest reads the active impersonator user ID from req
+// attributes attached by PrefixMiddleware or WithImpersonatorRequest.
+func ImpersonatorIDFromRequest(req *cakehttp.ServerRequest) (string, bool) {
+	if req == nil {
+		return "", false
+	}
+	if raw, ok := req.Attribute(impersonatorRequestAttr); ok {
+		if id, valid := normalizeUserID(raw); valid {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 func userIDFromContext(ctx context.Context) (string, bool) {

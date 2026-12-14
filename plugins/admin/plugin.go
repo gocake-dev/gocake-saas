@@ -317,9 +317,14 @@ func (p *Plugin) PrefixMiddleware() cakehttp.Middleware {
 				p.destroyImpersonatedSession(req)
 				return nil, revokedImpersonationError(req)
 			}
+			req = WithImpersonatorRequest(req, impID)
+			ctx = WithImpersonatorID(ctx, impID)
 		}
 
 		if !isAdminRequest(req) {
+			if impersonating && isWorkspaceWriteBlockedDuringImpersonation(req) {
+				return nil, forbiddenError("Workspace and billing changes are disabled while impersonating another user.", ErrForbidden)
+			}
 			return next.Handle(req)
 		}
 
@@ -542,10 +547,15 @@ func requestPathCandidates(req *cakehttp.ServerRequest) []string {
 }
 
 func matchesNormalizedAdminPath(raw string) bool {
+	return matchesNormalizedPrefix(raw, "/admin")
+}
+
+func matchesNormalizedPrefix(raw, prefix string) bool {
+	lowerPrefix := strings.ToLower(prefix)
 	cur := raw
 	for range 3 {
 		normalized := collapseSlashes(strings.ReplaceAll(cur, "\\", "/"))
-		if hasAdminPrefix(normalized) || hasAdminPrefix(path.Clean(normalized)) {
+		if hasPathPrefix(normalized, lowerPrefix) || hasPathPrefix(path.Clean(normalized), lowerPrefix) {
 			return true
 		}
 		next, err := url.PathUnescape(cur)
@@ -555,6 +565,55 @@ func matchesNormalizedAdminPath(raw string) bool {
 		cur = next
 	}
 	return false
+}
+
+func isWorkspaceWriteBlockedDuringImpersonation(req *cakehttp.ServerRequest) bool {
+	if req == nil || isSafeHTTPMethod(req) {
+		return false
+	}
+	if rp, ok := routing.RequestParams(req); ok && rp != nil {
+		matched := strings.ToLower(strings.TrimSpace(rp.MatchedRoute))
+		if matched == "/w" || strings.HasPrefix(matched, "/w/") ||
+			matched == "/workspaces" || strings.HasPrefix(matched, "/workspaces/") ||
+			matched == "/invites/accept" ||
+			strings.EqualFold(rp.Plugin, "Tenancy") {
+			return true
+		}
+	}
+	for _, raw := range requestPathCandidates(req) {
+		if matchesNormalizedPrefix(raw, "/w") ||
+			matchesNormalizedPrefix(raw, "/workspaces") ||
+			strings.EqualFold(cleanNormalizedPath(raw), "/invites/accept") {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeHTTPMethod(req *cakehttp.ServerRequest) bool {
+	if req == nil {
+		return true
+	}
+	isSafe := func(m string) bool {
+		switch strings.ToUpper(strings.TrimSpace(m)) {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			return true
+		default:
+			return false
+		}
+	}
+	if !isSafe(req.Method()) {
+		return false
+	}
+	if orig := req.OriginalMethod(); orig != "" && !isSafe(orig) {
+		return false
+	}
+	return true
+}
+
+func hasPathPrefix(p, lowerPrefix string) bool {
+	lower := strings.ToLower(p)
+	return lower == lowerPrefix || strings.HasPrefix(lower, lowerPrefix+"/")
 }
 
 func cleanNormalizedPath(raw string) string {
@@ -577,9 +636,4 @@ func collapseSlashes(s string) string {
 		s = "/" + s
 	}
 	return s
-}
-
-func hasAdminPrefix(p string) bool {
-	lower := strings.ToLower(p)
-	return lower == "/admin" || strings.HasPrefix(lower, "/admin/")
 }

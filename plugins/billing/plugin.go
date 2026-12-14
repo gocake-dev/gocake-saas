@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -256,13 +257,48 @@ func (p *Plugin) ValidateProviderConfig() error {
 }
 
 // ValidateProductionConfig refuses DevBillingProvider when debug is false and
-// validates that the active provider is properly configured.
+// validates that the active provider, Stripe API base URL, and paid plan price
+// IDs are properly configured for production.
 func (p *Plugin) ValidateProductionConfig(debug bool) error {
 	if err := p.ValidateProviderConfig(); err != nil {
 		return err
 	}
-	if !debug && p.IsDevProvider() {
+	if debug {
+		return nil
+	}
+	if p.IsDevProvider() {
 		return ErrDevBillingInProduction
+	}
+	if rawBase := strings.TrimSpace(p.cfg.StripeAPIBaseURL); rawBase != "" {
+		parsed, err := url.Parse(strings.TrimRight(rawBase, "/"))
+		if err != nil || parsed.Host == "" || !strings.EqualFold(parsed.Scheme, "https") {
+			return fmt.Errorf("%w: STRIPE_API_BASE_URL must use https:// when DEBUG=false (got %q)", ErrProviderUnavailable, rawBase)
+		}
+	}
+	if sp, ok := p.provider.(*StripeProvider); ok && sp != nil {
+		if sp.baseURL == nil || sp.baseURL.Host == "" || !strings.EqualFold(sp.baseURL.Scheme, "https") {
+			return fmt.Errorf("%w: STRIPE_API_BASE_URL must use https:// when DEBUG=false", ErrProviderUnavailable)
+		}
+	}
+	if p.provider != nil && p.provider.Name() == ProviderStripe {
+		requiredPlans := []struct {
+			code   string
+			envVar string
+		}{
+			{code: PlanPro, envVar: "STRIPE_PRICE_PRO"},
+			{code: PlanTeam, envVar: "STRIPE_PRICE_TEAM"},
+		}
+		for _, req := range requiredPlans {
+			def, ok := p.catalog.Get(req.code)
+			pid := strings.TrimSpace(def.StripePriceID)
+			if !ok || pid == "" ||
+				strings.EqualFold(pid, PlanFree) ||
+				strings.EqualFold(pid, PlanPro) ||
+				strings.EqualFold(pid, PlanTeam) ||
+				strings.ContainsAny(pid, " \t\r\n") {
+				return fmt.Errorf("%w: %s must be set to a valid Stripe price ID when DEBUG=false", ErrProviderUnavailable, req.envVar)
+			}
+		}
 	}
 	return nil
 }
@@ -700,7 +736,7 @@ func (p *Plugin) emitAudit(ctx context.Context, wsID, actorID, verb, object stri
 	}
 }
 
-func (p *Plugin) resolveBaseURL(req *cakehttp.ServerRequest) string {
+func (p *Plugin) resolveBaseURL() string {
 	if b := strings.TrimSpace(p.cfg.BaseURL); b != "" {
 		return strings.TrimRight(b, "/")
 	}
@@ -709,13 +745,6 @@ func (p *Plugin) resolveBaseURL(req *cakehttp.ServerRequest) string {
 	}
 	if b, ok := core.AppConfig().Read("App.fullBaseUrl").(string); ok && strings.TrimSpace(b) != "" {
 		return strings.TrimRight(strings.TrimSpace(b), "/")
-	}
-	if req != nil && req.HTTPRequest() != nil && req.HTTPRequest().Host != "" {
-		scheme := "http"
-		if req.HTTPRequest().TLS != nil {
-			scheme = "https"
-		}
-		return scheme + "://" + req.HTTPRequest().Host
 	}
 	return ""
 }

@@ -132,7 +132,8 @@ func (c *ActivityController) requireWorkspaceMember(ctx context.Context, require
 		return "", "", "", "", authentication.ErrUnauthenticated
 	}
 	wsID, slug, role, ok = c.plugin.currentTenant(ctx, req)
-	if !ok || strings.TrimSpace(wsID) == "" {
+	trimmedWS := strings.TrimSpace(wsID)
+	if !ok || trimmedWS == "" || trimmedWS == SystemWorkspaceID {
 		return "", "", "", "", notFoundError()
 	}
 	if slug == "" {

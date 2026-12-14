@@ -75,7 +75,7 @@ var (
 	ErrInviteRateLimited = errors.New("tenancy: invite rate limit exceeded")
 	// ErrInviteEmailMismatch is returned when an invite token belongs to a different email address.
 	ErrInviteEmailMismatch = errors.New("tenancy: invite does not match the signed-in email address")
-	// ErrEmailNotVerified is returned when an account with an unverified email attempts to accept an invite.
+	// ErrEmailNotVerified is returned when an account with an unverified email attempts to accept or send an invite.
 	ErrEmailNotVerified = errors.New("tenancy: verify your email address before accepting an invite")
 	// ErrForbidden is returned when a member lacks RBAC permission for an action.
 	ErrForbidden = errors.New("tenancy: forbidden")
@@ -91,6 +91,9 @@ var (
 	ErrMissingUserDirectory = errors.New("tenancy: user directory is not configured")
 	// ErrMissingMailer is returned when invite email delivery has no transport or job queue.
 	ErrMissingMailer = errors.New("tenancy: mailer transport is not configured")
+	// ErrMissingBaseURL is returned when invite link generation is invoked without
+	// a configured application BaseURL.
+	ErrMissingBaseURL = errors.New("tenancy: BaseURL must be configured")
 )
 
 // UserDirectory exposes narrow read-only user identity lookups injected from

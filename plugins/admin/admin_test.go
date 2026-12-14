@@ -729,3 +729,74 @@ func TestAdminImpersonationGuards(t *testing.T) {
 		t.Fatalf("expected session deleted from store after revoked impersonation check, found=%v err=%v", found, err)
 	}
 }
+
+func TestImpersonationBlocksWorkspaceWritesAndPropagatesImpersonatorID(t *testing.T) {
+	superAdmins := map[string]bool{"alice": true, "bob": false}
+	plug := admin.New(admin.Config{
+		Logger: slog.New(slog.DiscardHandler),
+		CurrentUserIDFromRequest: func(*cakehttp.ServerRequest) (string, bool) {
+			return "bob", true
+		},
+		ImpersonatorID: func(*cakehttp.ServerRequest) (string, bool) {
+			return "alice", true
+		},
+		IsSuperAdmin: func(_ context.Context, uid string) (bool, error) {
+			return superAdmins[uid], nil
+		},
+	})
+	mw := plug.PrefixMiddleware()
+	q := cakehttp.NewMiddlewareQueue().Add(mw)
+
+	// Safe methods on /w/* and /dashboard pass and attach impersonator ID.
+	for _, target := range []string{"/dashboard", "/w/acme", "/w/acme/billing", "/auth/logout"} {
+		method := http.MethodGet
+		if target == "/auth/logout" {
+			method = http.MethodPost
+		}
+		req := cakehttp.NewServerRequest(httptest.NewRequest(method, "http://example.test"+target, nil))
+		called := false
+		resp, err := q.Run(req, cakehttp.HandlerFunc(func(r *cakehttp.ServerRequest) (*cakehttp.Response, error) {
+			called = true
+			impID, ok := admin.ImpersonatorIDFromRequest(r)
+			if !ok || impID != "alice" {
+				return nil, fmt.Errorf("missing impersonator on request: (%q, %v)", impID, ok)
+			}
+			return cakehttp.NewResponse().SetStatus(http.StatusOK).SetBody("ok"), nil
+		}))
+		if err != nil || !called || resp == nil || resp.StatusCode() != http.StatusOK {
+			t.Fatalf("%s %s while impersonating failed: err=%v called=%v resp=%v", method, target, err, called, resp)
+		}
+	}
+
+	// Unsafe methods on /w/* (including path bypass encodings), /workspaces, and /invites/accept
+	// must fail closed with 403 and never reach the downstream handler.
+	blocked := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/w/acme/invites"},
+		{http.MethodPost, "/w/acme/billing/checkout"},
+		{http.MethodPost, "/w/acme/settings"},
+		{http.MethodPut, "/w/acme/settings"},
+		{http.MethodPatch, "/w/acme/settings"},
+		{http.MethodDelete, "/w/acme/members/1"},
+		{http.MethodPost, "//w/acme/invites"},
+		{http.MethodPost, "/%77/acme/invites"},
+		{http.MethodPost, "/workspaces"},
+		{http.MethodPost, "/invites/accept"},
+	}
+	for _, tc := range blocked {
+		req := cakehttp.NewServerRequest(httptest.NewRequest(tc.method, "http://example.test"+tc.path, nil))
+		resp, err := q.Run(req, cakehttp.HandlerFunc(func(*cakehttp.ServerRequest) (*cakehttp.Response, error) {
+			t.Fatalf("%s %s must NOT reach downstream handler during impersonation", tc.method, tc.path)
+			return nil, nil
+		}))
+		if resp != nil || cakehttp.ErrorStatus(err) != http.StatusForbidden || !errors.Is(err, admin.ErrForbidden) {
+			t.Fatalf("%s %s = (resp=%v err=%v), want 403 ErrForbidden", tc.method, tc.path, resp, err)
+		}
+		var he *cakehttp.HTTPError
+		if !errors.As(err, &he) || he.Headers.Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s %s 403 missing Cache-Control: no-store (%v)", tc.method, tc.path, err)
+		}
+	}
+}

@@ -11,7 +11,7 @@ import (
 func TestMiddlewareNeverEnqueuesNilOnCrossOriginError(t *testing.T) {
 	a, err := New(
 		WithLogger(slog.New(slog.DiscardHandler)),
-		WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		WithSecuritySalt("a8f3e9c1b4d7025f6a8c3e1b9d4f7a2c5e8b0d3f6a9c1e4b7d0f3a6c9e2b5d8f"),
 		WithAllowDevBillingInProd(),
 	)
 	if err != nil {

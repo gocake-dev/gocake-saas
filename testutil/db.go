@@ -67,7 +67,14 @@ func NewDB(t testing.TB, dialect string) string {
 	name := "gocake_saas_" + randomHex(6)
 	switch dialect {
 	case DialectSQLite:
-		return "sqlite:///" + filepath.Join(t.TempDir(), name+".sqlite")
+		dir, err := os.MkdirTemp("", "gocake-saas-*")
+		if err != nil {
+			t.Fatalf("testutil: mkdir temp: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.RemoveAll(dir)
+		})
+		return "sqlite:///" + filepath.Join(dir, name+".sqlite")
 	case DialectMySQL:
 		server := parseServerURL(t, envMySQLURL)
 		admin := openMySQLAdmin(t, server)

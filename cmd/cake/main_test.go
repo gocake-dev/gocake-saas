@@ -19,7 +19,7 @@ func TestCakeCLICommands(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "cli.sqlite")
 	datasource.Drop("default")
 	t.Setenv("DATABASE_URL", "sqlite:///"+dbPath)
-	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+	t.Setenv("SECURITY_SALT", "a8f3e9c1b4d7025f6a8c3e1b9d4f7a2c5e8b0d3f6a9c1e4b7d0f3a6c9e2b5d8f")
 	t.Cleanup(func() { datasource.Drop("default") })
 
 	runCmd := func(args ...string) string {

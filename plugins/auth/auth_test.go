@@ -1210,6 +1210,21 @@ func TestSetSuperAdminRevokeInvalidatesSessionsAndAdminScaffoldDeleteDisabled3DB
 			t.Fatalf("%s: register bob: %v", dialect, err)
 		}
 
+		// Low Fix #2: granting super-admin to an unverified account must fail closed,
+		// while revoking still succeeds regardless of email verification.
+		if err := plug.SetSuperAdminByEmail(ctx, alice.Email, true); !errors.Is(err, auth.ErrEmailNotVerified) {
+			t.Fatalf("%s: expected ErrEmailNotVerified granting super-admin to unverified user, got %v", dialect, err)
+		}
+		if isSuper, err := plug.IsSuperAdmin(ctx, alice.ID); err != nil || isSuper {
+			t.Fatalf("%s: expected unverified user not to become super-admin, got (%v, %v)", dialect, isSuper, err)
+		}
+		if err := plug.SetSuperAdminByEmail(ctx, alice.Email, false); err != nil {
+			t.Fatalf("%s: revoke super-admin on unverified user: %v", dialect, err)
+		}
+		if err := plug.UserStore().MarkEmailVerified(ctx, alice.ID); err != nil {
+			t.Fatalf("%s: MarkEmailVerified alice: %v", dialect, err)
+		}
+
 		if err := plug.SetSuperAdminByEmail(ctx, alice.Email, true); err != nil {
 			t.Fatalf("%s: grant super-admin: %v", dialect, err)
 		}
