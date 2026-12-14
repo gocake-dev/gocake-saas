@@ -698,10 +698,13 @@ func (a *Application) pingDB(ctx context.Context) error {
 }
 
 func (a *Application) shouldSkipCSRF(req *cakehttp.ServerRequest) bool {
-	if req == nil || len(a.csrfExemptPaths) == 0 {
+	if req == nil {
 		return false
 	}
-	return a.csrfExemptPaths[req.Path()]
+	if a.csrfExemptPaths[req.Path()] {
+		return true
+	}
+	return auth.IsBearerAPIRequest(req)
 }
 
 func (a *Application) shouldSecureCSRFCookie() bool {

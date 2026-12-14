@@ -37,7 +37,9 @@ func TestCakeCLICommands(t *testing.T) {
 
 	routesOut := runCmd("routes")
 	if !strings.Contains(routesOut, "/") || !strings.Contains(routesOut, "Home") ||
-		!strings.Contains(routesOut, "/auth/login") || !strings.Contains(routesOut, "/dashboard") {
+		!strings.Contains(routesOut, "/auth/login") || !strings.Contains(routesOut, "/dashboard") ||
+		!strings.Contains(routesOut, "/auth/oauth/github") || !strings.Contains(routesOut, "/auth/tokens") ||
+		!strings.Contains(routesOut, "/api/me") {
 		t.Fatalf("unexpected routes output:\n%s", routesOut)
 	}
 
@@ -48,6 +50,7 @@ func TestCakeCLICommands(t *testing.T) {
 		"AuthCreateUsersTable",
 		"AuthCreateTokensTable",
 		"AuthCreateUserSessionsTable",
+		"AuthCreateUserIdentitiesTable",
 	} {
 		if !strings.Contains(migrateOut, wantMig) {
 			t.Fatalf("unexpected migrate output (missing %s):\n%s", wantMig, migrateOut)
@@ -65,7 +68,7 @@ func TestCakeCLICommands(t *testing.T) {
 	if len(report.Routes) == 0 || len(report.Controllers) == 0 {
 		t.Fatalf("expected non-empty routes and controllers: routes=%d controllers=%d", len(report.Routes), len(report.Controllers))
 	}
-	if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 6 || len(report.Migrations.Pending) != 0 {
+	if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 7 || len(report.Migrations.Pending) != 0 {
 		t.Fatalf("unexpected inspect migrations: %+v", report.Migrations)
 	}
 }

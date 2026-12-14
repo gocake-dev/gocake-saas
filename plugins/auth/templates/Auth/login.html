@@ -4,6 +4,10 @@
     <h1>Sign in</h1>
     <p class="auth-subtitle">Access your account dashboard and workspaces.</p>
 
+    {{ with .oauthError }}
+      <div class="flash flash-error" role="alert">{{ . }}</div>
+    {{ end }}
+
     <form method="post" action="{{ .loginAction }}" accept-charset="utf-8">
       <input type="hidden" name="_csrfToken" value="{{ .csrfToken }}">
 
@@ -23,5 +27,12 @@
         <a class="btn" href="/auth/register">Create account</a>
       </div>
     </form>
+
+    {{ if .githubEnabled }}
+      <div class="auth-oauth">
+        <div class="auth-divider"><span>or</span></div>
+        <a class="btn btn-oauth" href="{{ .githubOAuthURL }}">Continue with GitHub</a>
+      </div>
+    {{ end }}
   </div>
 </section>

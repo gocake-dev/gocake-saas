@@ -1,0 +1,73 @@
+{{assign "title" "Personal API Tokens"}}
+<section class="tokens-shell">
+  <div class="card tokens-card">
+    <div class="tokens-header">
+      <div>
+        <h1>Personal API Tokens</h1>
+        <p class="auth-subtitle">Create revocable Bearer tokens for <code>Authorization: Bearer &lt;token&gt;</code> requests to <code>/api/*</code>.</p>
+      </div>
+      <a class="btn" href="/dashboard">Back to dashboard</a>
+    </div>
+
+    {{ if .newToken }}
+      <div class="flash flash-success" role="status">
+        <p><strong>Token created ({{ .newTokenName }}).</strong> Copy it now &mdash; it will never be shown again:</p>
+        <p><code class="token-secret">{{ .newToken }}</code></p>
+      </div>
+    {{ end }}
+
+    <form method="post" action="/auth/tokens" accept-charset="utf-8" class="tokens-form">
+      <input type="hidden" name="_csrfToken" value="{{ .csrfToken }}">
+
+      <div class="input{{ if index .errors "name" }} error{{ end }}">
+        <label class="form-label" for="token-name">Token name</label>
+        <input id="token-name" type="text" name="name" value="{{ .tokenName }}" required maxlength="100" autocomplete="off" placeholder="e.g. CI deployment">
+        {{ with index .errors "name" }}<div class="error-message">{{ . }}</div>{{ end }}
+      </div>
+
+      <div class="input{{ if index .errors "expires_in_days" }} error{{ end }}">
+        <label class="form-label" for="token-expiry">Expiration</label>
+        <select id="token-expiry" name="expires_in_days">
+          <option value="30"{{ if eq .expiresInDays "30" }} selected{{ end }}>30 days</option>
+          <option value="90"{{ if eq .expiresInDays "90" }} selected{{ end }}>90 days</option>
+          <option value="365"{{ if eq .expiresInDays "365" }} selected{{ end }}>1 year</option>
+        </select>
+        {{ with index .errors "expires_in_days" }}<div class="error-message">{{ . }}</div>{{ end }}
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" type="submit">Create API token</button>
+      </div>
+    </form>
+
+    <h2>Active tokens</h2>
+    {{ if .tokens }}
+      <div class="table-responsive">
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Created</th>
+              <th>Expires</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{ range .tokens }}
+              <tr>
+                <td>{{ .Name }}</td>
+                <td>{{ .CreatedLabel }}</td>
+                <td>{{ .ExpiresLabel }}</td>
+                <td>
+                  {{ (form).PostButton "Revoke" .RevokeURL "class" "btn btn-danger btn-sm" }}
+                </td>
+              </tr>
+            {{ end }}
+          </tbody>
+        </table>
+      </div>
+    {{ else }}
+      <p class="auth-subtitle">No active personal API tokens yet.</p>
+    {{ end }}
+  </div>
+</section>

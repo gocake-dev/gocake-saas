@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,36 +53,43 @@ var embeddedTemplates embed.FS
 
 // Config configures the authentication plugin constructed by New.
 type Config struct {
-	ConnectionName string
-	BaseURL        string
-	FromEmail      string
-	FromName       string
-	Transport      mailer.Transport
-	TransportFunc  func() mailer.Transport
-	Logger         *slog.Logger
-	Audit          AuditFunc
-	PasswordHasher authentication.PasswordHasher
-	SessionTimeout time.Duration
-	VerifyTTL      time.Duration
-	ResetTTL       time.Duration
-	Now            func() time.Time
-	UseJobs        *bool
+	ConnectionName     string
+	BaseURL            string
+	FromEmail          string
+	FromName           string
+	Transport          mailer.Transport
+	TransportFunc      func() mailer.Transport
+	Logger             *slog.Logger
+	Audit              AuditFunc
+	PasswordHasher     authentication.PasswordHasher
+	SessionTimeout     time.Duration
+	VerifyTTL          time.Duration
+	ResetTTL           time.Duration
+	APITokenTTL        time.Duration
+	Now                func() time.Time
+	UseJobs            *bool
+	GitHubClientID     string
+	GitHubClientSecret string
+	OAuthProviders     []authentication.OAuth2Provider
+	OAuthHTTPClient    *http.Client
+	OAuthStateStore    authentication.OAuth2StateStore
 }
 
 // Plugin implements GoCake's authentication plugin with email/password login,
-// registration, email verification, password reset, and user-bound DB session
-// invalidation.
+// registration, email verification, password reset, GitHub OAuth2+PKCE,
+// TokenStore-backed personal API tokens, and user-bound DB session invalidation.
 type Plugin struct {
 	*core.BasePlugin
 
-	cfg        Config
-	logger     *slog.Logger
-	hasher     authentication.PasswordHasher
-	usersTable *orm.Table[User]
-	users      *UserStore
-	sessions   *UserSessionHandler
-	provider   authentication.ServiceProvider
-	middleware *authentication.Middleware
+	cfg         Config
+	logger      *slog.Logger
+	hasher      authentication.PasswordHasher
+	usersTable  *orm.Table[User]
+	users       *UserStore
+	sessions    *UserSessionHandler
+	oauthClient *authentication.OAuth2Client
+	provider    authentication.ServiceProvider
+	middleware  *authentication.Middleware
 
 	mu            sync.RWMutex
 	transport     mailer.Transport
@@ -133,7 +142,7 @@ func New(configs ...Config) *Plugin {
 	}
 	sessions := NewUserSessionHandler(cfg.ConnectionName, sessOpts...)
 
-	webProvider := authentication.NewWebProvider(usersTable, authentication.WebAuthConfig{
+	webBaseProvider := authentication.NewWebProvider(usersTable, authentication.WebAuthConfig{
 		LoginURL:          "/auth/login",
 		UsernameField:     "email",
 		FormUsernameField: "email",
@@ -144,8 +153,8 @@ func New(configs ...Config) *Plugin {
 		QueryParam:        "redirect",
 		PasswordHasher:    hasher,
 	})
-	provider := func(req *cakehttp.ServerRequest) *authentication.Service {
-		svc := webProvider(req)
+	webProvider := func(req *cakehttp.ServerRequest) *authentication.Service {
+		svc := webBaseProvider(req)
 		for _, a := range svc.Authenticators() {
 			if pi, ok := a.Identifier().(*authentication.PasswordIdentifier); ok {
 				pi.SetResolver(newEmailNormalizingResolver(pi.Resolver()))
@@ -164,8 +173,6 @@ func New(configs ...Config) *Plugin {
 		usersTable:    usersTable,
 		users:         users,
 		sessions:      sessions,
-		provider:      provider,
-		middleware:    authentication.NewMiddleware(provider),
 		transport:     cfg.Transport,
 		transportFunc: cfg.TransportFunc,
 		audit:         cfg.Audit,
@@ -173,6 +180,29 @@ func New(configs ...Config) *Plugin {
 	if cfg.UseJobs != nil {
 		p.jobsEnabled.Store(*cfg.UseJobs)
 	}
+
+	apiProvider := func(_ *cakehttp.ServerRequest) *authentication.Service {
+		svc := authentication.NewService(authentication.ServiceConfig{})
+		svc.AddAuthenticator(newBearerJSONAuthenticator(NewTokenStoreIdentifier(p.tokenStore, p.users)))
+		return svc
+	}
+	prefixProvider := authentication.NewPrefixRouterProvider(map[string]authentication.ServiceProvider{
+		"/api/": apiProvider,
+		"/":     webProvider,
+	})
+	p.provider = func(req *cakehttp.ServerRequest) *authentication.Service {
+		if req != nil && isDecodedAPIPath(req.Path()) {
+			return apiProvider(req)
+		}
+		return prefixProvider(req)
+	}
+	p.middleware = authentication.NewMiddleware(p.provider)
+
+	oauthClient, err := newOAuthClient(cfg, p.resolveBaseURL(), &dynamicAccountLinker{plugin: p})
+	if err != nil {
+		panic(fmt.Errorf("auth: configure OAuth2 client: %w", err))
+	}
+	p.oauthClient = oauthClient
 	return p
 }
 
@@ -215,6 +245,14 @@ func (p *Plugin) Routes(routes *routing.RouteBuilder) {
 			Name:    "auth.login",
 			Methods: []string{"GET", "POST"},
 		})
+		authRoutes.Connect("/auth/oauth/github", map[string]string{"action": "oauthGitHub"}, routing.RouteOptions{
+			Name:    "auth.oauth_github",
+			Methods: []string{"GET"},
+		})
+		authRoutes.Connect("/auth/oauth/github/callback", map[string]string{"action": "oauthGitHubCallback"}, routing.RouteOptions{
+			Name:    "auth.oauth_github_callback",
+			Methods: []string{"GET"},
+		})
 		authRoutes.Connect("/auth/logout", map[string]string{"action": "logout"}, routing.RouteOptions{
 			Name:    "auth.logout",
 			Methods: []string{"POST"},
@@ -231,8 +269,22 @@ func (p *Plugin) Routes(routes *routing.RouteBuilder) {
 			Name:    "auth.resend_verification",
 			Methods: []string{"POST"},
 		})
+		authRoutes.Connect("/auth/tokens", map[string]string{"action": "tokens"}, routing.RouteOptions{
+			Name:    "auth.tokens",
+			Methods: []string{"GET", "POST"},
+		})
+		authRoutes.Connect("/auth/tokens/{id}/revoke", map[string]string{"action": "revokeToken"}, routing.RouteOptions{
+			Name:     "auth.tokens_revoke",
+			Methods:  []string{"POST"},
+			Patterns: map[string]string{"id": `[0-9]+`},
+			Pass:     []string{"id"},
+		})
 		authRoutes.Connect("/dashboard", map[string]string{"action": "dashboard"}, routing.RouteOptions{
 			Name:    "auth.dashboard",
+			Methods: []string{"GET"},
+		})
+		authRoutes.Connect("/api/me", map[string]string{"action": "apiMe"}, routing.RouteOptions{
+			Name:    "auth.api_me",
 			Methods: []string{"GET"},
 		})
 	})
@@ -241,7 +293,22 @@ func (p *Plugin) Routes(routes *routing.RouteBuilder) {
 
 // Middleware attaches GoCake's authentication.Middleware to queue.
 func (p *Plugin) Middleware(queue *cakehttp.MiddlewareQueue) *cakehttp.MiddlewareQueue {
-	return queue.Add(p.middleware)
+	return queue.Add(cakehttp.MiddlewareFunc(func(req *cakehttp.ServerRequest, next cakehttp.Handler) (*cakehttp.Response, error) {
+		resp, err := p.middleware.Process(req, next)
+		if err != nil {
+			return nil, err
+		}
+		// GoCake's challengeResponse copies AuthenticationRequiredError.Headers via
+		// Header().Add onto cakehttp.NewResponse(), leaving text/html; charset=UTF-8
+		// ahead of application/json. Collapse it back down so JSON 401s carry only
+		// Content-Type: application/json.
+		if resp != nil && resp.StatusCode() == http.StatusUnauthorized {
+			if cts := resp.Header().Values("Content-Type"); len(cts) > 1 && slices.Contains(cts, "application/json") {
+				_ = resp.SetType("application/json")
+			}
+		}
+		return resp, nil
+	}))
 }
 
 // RegisterJobs registers async auth email delivery, async password-reset
@@ -323,6 +390,22 @@ func (p *Plugin) Users() *orm.Table[User] { return p.usersTable }
 
 // UserStore returns the UserStore backing authentication flows.
 func (p *Plugin) UserStore() *UserStore { return p.users }
+
+// GitHubOAuthEnabled reports whether GitHub OAuth2 login is configured.
+func (p *Plugin) GitHubOAuthEnabled() bool {
+	if p.oauthClient == nil {
+		return false
+	}
+	_, ok := p.oauthClient.Provider(githubProviderName)
+	return ok
+}
+
+func (p *Plugin) now() time.Time {
+	if p.cfg.Now != nil {
+		return p.cfg.Now().UTC().Truncate(time.Microsecond)
+	}
+	return utcNow()
+}
 
 // SetTransport sets the mailer transport used by verification and reset emails.
 func (p *Plugin) SetTransport(tr mailer.Transport) {

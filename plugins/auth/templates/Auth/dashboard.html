@@ -10,6 +10,7 @@
   <h1>Welcome, {{ .user.Name }}</h1>
   <p>Signed in as <strong>{{ .user.Email }}</strong>.</p>
   <div class="actions">
+    <a class="btn" href="/auth/tokens">API Tokens</a>
     {{ if not .verified }}
       {{ (form).PostButton "Resend verification email" "/auth/resend-verification" "class" "btn btn-primary" }}
     {{ end }}
