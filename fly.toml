@@ -1,0 +1,37 @@
+app = "gocake-saas"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+# Multi-process production layout (dedicated worker + DB-backed realtime pub/sub).
+# For single-machine mode without a separate worker process, remove `worker`
+# below and set EMBEDDED_WORKER = "true" and REALTIME_BROKER = "memory".
+[env]
+  DEBUG = "false"
+  PORT = "8080"
+  TRUST_PROXY = "true"
+  REALTIME_BROKER = "dbpoll"
+  EMBEDDED_WORKER = "false"
+
+[deploy]
+  release_command = "migrations migrate"
+
+[processes]
+  web = "server -H 0.0.0.0 -p 8080"
+  worker = "jobs work"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["web"]
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "15s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "5s"

@@ -24,6 +24,9 @@ func run(ctx context.Context, argv []string, io *console.ConsoleIo) (int, error)
 	if allowsMissingSalt(argv) {
 		opts = append(opts, app.WithOptionalSecuritySalt(), app.WithAllowDevBillingInProd())
 	}
+	if isDeployCheck(argv) {
+		opts = append(opts, app.WithDeployCheckMode())
+	}
 	a, err := app.New(opts...)
 	if err != nil {
 		return console.CodeError, err
@@ -46,6 +49,10 @@ func allowsMissingSalt(argv []string) bool {
 	default:
 		return false
 	}
+}
+
+func isDeployCheck(argv []string) bool {
+	return len(argv) > 2 && argv[1] == "deploy" && argv[2] == "check"
 }
 
 func main() {

@@ -193,6 +193,15 @@ func WithAllowDevBillingInProd() Option {
 	}
 }
 
+// WithDeployCheckMode configures Bootstrap and Console for `cake deploy check`
+// so invalid/unset production environment variables are reported in the
+// structured CheckReport rather than aborting Bootstrap prematurely.
+func WithDeployCheckMode() Option {
+	return func(a *Application) {
+		a.deployCheckMode = true
+	}
+}
+
 // WithRawBodyPaths registers exact request paths that bypass BodyParserMiddleware
 // so raw request bytes remain intact for cryptographic webhook signature verification.
 func WithRawBodyPaths(paths ...string) Option {
@@ -233,6 +242,7 @@ type Application struct {
 	adminConfig           *admin.Config
 	adminPlugin           *admin.Plugin
 	allowDevBillingInProd bool
+	deployCheckMode       bool
 
 	jobRegistry  *jobs.Registry
 	jobConn      *database.Connection
@@ -426,6 +436,9 @@ func (a *Application) mountDefaultAuthPlugin() error {
 	if cfg.FromName == "" {
 		cfg.FromName = a.appName
 	}
+	if strings.TrimSpace(cfg.FromEmail) == "" {
+		cfg.FromEmail = strings.TrimSpace(os.Getenv("MAIL_FROM"))
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = a.logger
 	}
@@ -475,6 +488,9 @@ func (a *Application) mountDefaultTenancyPlugin() error {
 	}
 	if cfg.FromName == "" {
 		cfg.FromName = a.appName
+	}
+	if strings.TrimSpace(cfg.FromEmail) == "" {
+		cfg.FromEmail = strings.TrimSpace(os.Getenv("MAIL_FROM"))
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = a.logger
@@ -537,6 +553,9 @@ func (a *Application) mountDefaultActivityPlugin() error {
 	}
 	if cfg.FromName == "" {
 		cfg.FromName = a.appName
+	}
+	if strings.TrimSpace(cfg.FromEmail) == "" {
+		cfg.FromEmail = strings.TrimSpace(os.Getenv("MAIL_FROM"))
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = a.logger
@@ -1097,7 +1116,7 @@ func (a *Application) AddRawBodyPaths(paths ...string) {
 }
 
 func (a *Application) ensureBillingConfigured() error {
-	if a.billingPlugin == nil {
+	if a.billingPlugin == nil || a.deployCheckMode {
 		return nil
 	}
 	if a.allowDevBillingInProd {
@@ -1214,9 +1233,12 @@ func (a *Application) Bootstrap(ctx context.Context) error {
 		}
 	}
 	if err := routing.SetFullBaseURL(baseURL); err != nil {
-		return fmt.Errorf("%s: %w", baseURLEnv, err)
+		if !a.deployCheckMode {
+			return fmt.Errorf("%s: %w", baseURLEnv, err)
+		}
+	} else {
+		a.fullBaseURL = baseURL
 	}
-	a.fullBaseURL = baseURL
 
 	if err := a.configureDatabase(); err != nil {
 		return err
@@ -1236,6 +1258,9 @@ func (a *Application) Bootstrap(ctx context.Context) error {
 	}
 
 	a.wireStaticPluginHooks()
+	if a.deployCheckMode {
+		return nil
+	}
 	return a.initJobHandles()
 }
 
@@ -1338,7 +1363,7 @@ func (a *Application) buildCrossOriginMiddleware() (*cakehttp.CrossOriginProtect
 }
 
 func (a *Application) configureDatabase() error {
-	if slices.Contains(datasource.Configured(), "default") {
+	if a.deployCheckMode || slices.Contains(datasource.Configured(), "default") {
 		return nil
 	}
 	dsn := os.Getenv("DATABASE_URL")
@@ -1372,10 +1397,16 @@ func (a *Application) configureMailer() error {
 	if mailURL := strings.TrimSpace(os.Getenv("MAILER_URL")); mailURL != "" {
 		a.transportFactory.Drop("default")
 		if err := a.transportFactory.SetConfig("default", mailURL); err != nil {
+			if a.deployCheckMode {
+				return nil
+			}
 			return fmt.Errorf("MAILER_URL: %w", err)
 		}
 		tr, err := a.transportFactory.Get("default")
 		if err != nil {
+			if a.deployCheckMode {
+				return nil
+			}
 			return fmt.Errorf("MAILER_URL: %w", err)
 		}
 		a.mailerTransport = tr
@@ -1475,8 +1506,10 @@ func (a *Application) Console(commands *console.CommandCollection) *console.Comm
 		a.wiredBootstrap[p.Name()] = true
 	}
 	a.wireStaticPluginHooks()
-	if err := a.initJobs(); err != nil {
-		a.logger.Error("failed to initialize jobs during console setup", "error", err)
+	if !a.deployCheckMode {
+		if err := a.initJobs(); err != nil {
+			a.logger.Error("failed to initialize jobs during console setup", "error", err)
+		}
 	}
 	command.AddDefaultCommands(commands, a, a.routes, a.migrations)
 	var conn *database.Connection
@@ -1484,6 +1517,7 @@ func (a *Application) Console(commands *console.CommandCollection) *console.Comm
 		conn, _ = a.dbConnection()
 	}
 	command.AddJobsCommands(commands, conn, a.jobRegistry, a.jobScheduler)
+	commands.Add("deploy check", &deployCheckCommand{app: a})
 	commands.Add("server", &serverCommand{
 		app: a,
 		srv: command.NewServerCommand(a),
