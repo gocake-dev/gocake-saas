@@ -113,6 +113,7 @@ type Config struct {
 	ConnectionName           string
 	CurrentUserID            func(ctx context.Context) (string, bool)
 	CurrentUserIDFromRequest func(req *cakehttp.ServerRequest) (string, bool)
+	WithUserID               func(ctx context.Context, userID string) context.Context
 	Users                    UserDirectory
 	Audit                    AuditFunc
 	SeatLimit                SeatLimitFunc

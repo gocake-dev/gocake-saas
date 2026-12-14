@@ -1,0 +1,50 @@
+{{assign "title" "Super Admin"}}
+<section class="hero">
+  <div class="actions">
+    <span class="badge badge-accent">Super Admin</span>
+  </div>
+  <h1>Admin Console</h1>
+  <p>Cross-tenant resource administration, background job queue inspection, and audited user impersonation.</p>
+  <div class="actions">
+    {{ range .resources }}
+      <a class="btn btn-primary" href="{{ .BaseURL }}">{{ .Label }}</a>
+    {{ end }}
+    <a class="btn" href="/admin/jobs">Jobs Queue</a>
+  </div>
+</section>
+
+<section class="grid" aria-label="Jobs summary">
+  <article class="card">
+    <h2>Pending</h2>
+    <p class="admin-stat">{{ .jobSummary.Pending }}</p>
+  </article>
+  <article class="card">
+    <h2>Running</h2>
+    <p class="admin-stat">{{ .jobSummary.Running }}</p>
+  </article>
+  <article class="card">
+    <h2>Retryable</h2>
+    <p class="admin-stat">{{ .jobSummary.Retryable }}</p>
+  </article>
+  <article class="card">
+    <h2>Completed</h2>
+    <p class="admin-stat">{{ .jobSummary.Completed }}</p>
+  </article>
+  <article class="card">
+    <h2>Dead</h2>
+    <p class="admin-stat">{{ .jobSummary.Dead }}</p>
+  </article>
+</section>
+
+<section class="card admin-panel" aria-label="Audited Impersonation">
+  <h2>Impersonate User</h2>
+  <p>Switch into a non-super-admin user account by ID for support investigation. Super-admin accounts cannot be impersonated.</p>
+  <form method="post" action="/admin/impersonate" accept-charset="utf-8" class="admin-inline-form">
+    <input type="hidden" name="_csrfToken" value="{{ .csrfToken }}">
+    <div class="input">
+      <label for="impersonate-user-id">User ID</label>
+      <input type="text" id="impersonate-user-id" name="user_id" required placeholder="Enter target user ID">
+    </div>
+    <button type="submit" class="btn btn-primary">Impersonate</button>
+  </form>
+</section>

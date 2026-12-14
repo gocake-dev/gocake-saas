@@ -221,8 +221,10 @@ func TestUserSessionHandler3DB(t *testing.T) {
 			t.Fatalf("%s: empty session id err = %v, want ErrEmptySessionID", dialect, err)
 		}
 
-		// Write two sessions for alice, one for bob, and one anonymous session.
+		// Write two direct sessions for alice, one impersonating session (alice -> bob),
+		// one direct session for bob, and one anonymous session.
 		alicePayload, _ := json.Marshal(map[string]any{"Auth": "alice-id", "Config": map[string]any{"identified": true}})
+		aliceImpBobPayload, _ := json.Marshal(map[string]any{"Auth": "bob-id", "AuthImpersonate": "alice-id", "Config": map[string]any{"identified": true}})
 		bobPayload, _ := json.Marshal(map[string]any{"Auth": "bob-id", "Config": map[string]any{"identified": true}})
 		anonPayload, _ := json.Marshal(map[string]any{"Flash": map[string]any{"flash": []any{}}})
 
@@ -232,6 +234,7 @@ func TestUserSessionHandler3DB(t *testing.T) {
 		}{
 			{"sess-alice-1", alicePayload},
 			{"sess-alice-2", alicePayload},
+			{"sess-alice-imp-bob", aliceImpBobPayload},
 			{"sess-bob-1", bobPayload},
 			{"sess-anon-1", anonPayload},
 		} {
@@ -245,7 +248,7 @@ func TestUserSessionHandler3DB(t *testing.T) {
 			t.Fatalf("%s: Write duplicate identical payload: %v", dialect, err)
 		}
 
-		// Verify user_id column was extracted and stored.
+		// Verify user_id and impersonator_id columns were extracted and stored.
 		var aliceCount int
 		rows, err := conn.Query(ctx, "SELECT COUNT(*) FROM user_sessions WHERE user_id = ?", "alice-id")
 		if err != nil {
@@ -262,11 +265,28 @@ func TestUserSessionHandler3DB(t *testing.T) {
 			t.Fatalf("%s: alice session count = %d, want 2", dialect, aliceCount)
 		}
 
-		// InvalidateUserSessions removes both alice sessions without affecting bob or anon.
+		var impCount int
+		impRows, err := conn.Query(ctx, "SELECT COUNT(*) FROM user_sessions WHERE user_id = ? AND impersonator_id = ?", "bob-id", "alice-id")
+		if err != nil {
+			t.Fatalf("%s: count alice impersonating bob sessions: %v", dialect, err)
+		}
+		if impRows.Next() {
+			if err := impRows.Scan(&impCount); err != nil {
+				_ = impRows.Close()
+				t.Fatal(err)
+			}
+		}
+		_ = impRows.Close()
+		if impCount != 1 {
+			t.Fatalf("%s: alice->bob impersonation session count = %d, want 1", dialect, impCount)
+		}
+
+		// InvalidateUserSessions removes BOTH direct alice sessions AND alice's impersonation
+		// session of bob without affecting bob's own direct session or anon.
 		if err := h.InvalidateUserSessions(ctx, "alice-id"); err != nil {
 			t.Fatalf("%s: InvalidateUserSessions: %v", dialect, err)
 		}
-		for _, id := range []string{"sess-alice-1", "sess-alice-2"} {
+		for _, id := range []string{"sess-alice-1", "sess-alice-2", "sess-alice-imp-bob"} {
 			if _, found, err := h.Read(ctx, id); err != nil || found {
 				t.Fatalf("%s: expected invalidated %s to be absent, got found=%v err=%v", dialect, id, found, err)
 			}
@@ -1159,6 +1179,124 @@ func TestSessionCleanupJobAndHourlyCronSchedule3DB(t *testing.T) {
 
 		if _, found, err := h.Read(ctx, "sess-active"); err != nil || !found {
 			t.Fatalf("%s: active session should remain readable: found=%v err=%v", dialect, found, err)
+		}
+	})
+}
+
+func TestSetSuperAdminRevokeInvalidatesSessionsAndAdminScaffoldDeleteDisabled3DB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		conn := configureDefaultConn(t, dsn)
+		src := migrations.NewSource()
+		jobs.RegisterMigrations(src)
+		auth.RegisterMigrations(src)
+		migrateTestDB(t, ctx, conn, src)
+
+		plug := auth.New(auth.Config{Logger: slog.New(slog.DiscardHandler)})
+		alice, _, err := plug.UserStore().Register(ctx, map[string]any{
+			"email":    "alice-adm-plug@example.com",
+			"name":     "Alice",
+			"password": "alice-password-123",
+		})
+		if err != nil {
+			t.Fatalf("%s: register alice: %v", dialect, err)
+		}
+		bob, _, err := plug.UserStore().Register(ctx, map[string]any{
+			"email":    "bob-adm-plug@example.com",
+			"name":     "Bob",
+			"password": "bob-password-123",
+		})
+		if err != nil {
+			t.Fatalf("%s: register bob: %v", dialect, err)
+		}
+
+		if err := plug.SetSuperAdminByEmail(ctx, alice.Email, true); err != nil {
+			t.Fatalf("%s: grant super-admin: %v", dialect, err)
+		}
+
+		sh := plug.SessionHandler()
+		aliceDirect, _ := json.Marshal(map[string]any{"Auth": alice.ID, "Config": map[string]any{"identified": true}})
+		aliceImpBob, _ := json.Marshal(map[string]any{"Auth": bob.ID, "AuthImpersonate": alice.ID, "Config": map[string]any{"identified": true}})
+		bobDirect, _ := json.Marshal(map[string]any{"Auth": bob.ID, "Config": map[string]any{"identified": true}})
+
+		for id, raw := range map[string][]byte{
+			"sess-alice-direct":  aliceDirect,
+			"sess-alice-imp-bob": aliceImpBob,
+			"sess-bob-direct":    bobDirect,
+		} {
+			if err := sh.Write(ctx, id, raw, cakehttp.SessionWrite{}); err != nil {
+				t.Fatalf("%s: Write %s: %v", dialect, id, err)
+			}
+		}
+
+		// Revoking Alice's super-admin privileges immediately deletes BOTH her direct
+		// session AND her impersonation session, while keeping Bob's own session intact.
+		if err := plug.SetSuperAdminByEmail(ctx, alice.Email, false); err != nil {
+			t.Fatalf("%s: revoke super-admin: %v", dialect, err)
+		}
+		for _, deadID := range []string{"sess-alice-direct", "sess-alice-imp-bob"} {
+			if _, found, rErr := sh.Read(ctx, deadID); rErr != nil || found {
+				t.Fatalf("%s: expected session %s invalidated on super-admin revoke, found=%v err=%v", dialect, deadID, found, rErr)
+			}
+		}
+		if _, found, rErr := sh.Read(ctx, "sess-bob-direct"); rErr != nil || !found {
+			t.Fatalf("%s: expected bob's own session intact, found=%v err=%v", dialect, found, rErr)
+		}
+
+		// AdminUsersController disables both add and delete even for an authorized super-admin.
+		if err := plug.SetSuperAdminByEmail(ctx, alice.Email, true); err != nil {
+			t.Fatal(err)
+		}
+		factory := controller.NewFactory()
+		factory.Register("Admin/Users", func() controller.Controller {
+			return plug.NewAdminUsersController(func(c context.Context) error {
+				uid, ok := auth.CurrentUserID(c)
+				if !ok || uid != alice.ID {
+					return cakehttp.NewForbiddenError("Super-admin privileges are required.")
+				}
+				return nil
+			})
+		})
+		routes := routing.NewRouteCollection()
+		routing.NewRouteBuilder(routes, "/", nil).Prefix("Admin", nil, func(sr *routing.RouteBuilder) {
+			sr.Scope("/users", map[string]string{"plugin": "", "controller": "Users"}, func(rr *routing.RouteBuilder) {
+				rr.Connect("/add", map[string]string{"action": "add"}, routing.RouteOptions{Methods: []string{"GET", "POST"}})
+				rr.Connect("/delete/{id}", map[string]string{"action": "delete"}, routing.RouteOptions{
+					Patterns: map[string]string{"id": `[A-Za-z0-9_-]+`},
+					Pass:     []string{"id"},
+				})
+			})
+		})
+		reloadedAlice, err := plug.UserStore().FindByID(ctx, alice.ID)
+		if err != nil || reloadedAlice == nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/admin/users/add"},
+			{http.MethodPost, "/admin/users/delete/" + bob.ID},
+		} {
+			hr := httptest.NewRequest(tc.method, "http://example.test"+tc.path, nil)
+			p, pErr := routes.ParseRequest(cakehttp.NewServerRequest(hr))
+			if pErr != nil {
+				t.Fatalf("%s: ParseRequest(%s): %v", dialect, tc.path, pErr)
+			}
+			req := cakehttp.NewServerRequest(hr).
+				WithAttribute(routing.ParamsAttribute, p).
+				WithAttribute(routing.RoutesAttribute, routes).
+				WithAttribute("identity", reloadedAlice)
+			if _, hErr := factory.Handle(req); cakehttp.ErrorStatus(hErr) != http.StatusForbidden {
+				t.Fatalf("%s: %s %s = %v, want 403", dialect, tc.method, tc.path, hErr)
+			}
+		}
+
+		// Bob remains untouched in users table.
+		bobAfter, err := plug.UserStore().FindByID(ctx, bob.ID)
+		if err != nil || bobAfter == nil || bobAfter.Email != bob.Email {
+			t.Fatalf("%s: bob deleted or altered: %+v err=%v", dialect, bobAfter, err)
 		}
 	})
 }

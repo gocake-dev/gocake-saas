@@ -22,14 +22,14 @@ const UserSessionTable = "user_sessions"
 
 const (
 	sqlReadSession             = "SELECT data, expires_at FROM user_sessions WHERE id = ?"
-	sqlUpdateSession           = "UPDATE user_sessions SET user_id = ?, data = ?, expires_at = ? WHERE id = ?"
+	sqlUpdateSession           = "UPDATE user_sessions SET user_id = ?, impersonator_id = ?, data = ?, expires_at = ? WHERE id = ?"
 	sqlCheckSessionExists      = "SELECT 1 FROM user_sessions WHERE id = ?"
-	sqlInsertSession           = "INSERT INTO user_sessions (id, user_id, data, expires_at) VALUES (?, ?, ?, ?)"
-	sqlUpsertSessionOnConflict = "INSERT INTO user_sessions (id, user_id, data, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id, data = excluded.data, expires_at = excluded.expires_at"
-	sqlUpsertSessionMySQL      = "INSERT INTO user_sessions (id, user_id, data, expires_at) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE user_id = ?, data = ?, expires_at = ?"
+	sqlInsertSession           = "INSERT INTO user_sessions (id, user_id, impersonator_id, data, expires_at) VALUES (?, ?, ?, ?, ?)"
+	sqlUpsertSessionOnConflict = "INSERT INTO user_sessions (id, user_id, impersonator_id, data, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id, impersonator_id = excluded.impersonator_id, data = excluded.data, expires_at = excluded.expires_at"
+	sqlUpsertSessionMySQL      = "INSERT INTO user_sessions (id, user_id, impersonator_id, data, expires_at) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE user_id = ?, impersonator_id = ?, data = ?, expires_at = ?"
 	sqlDeleteSession           = "DELETE FROM user_sessions WHERE id = ?"
 	sqlDeleteExpiredSession    = "DELETE FROM user_sessions WHERE expires_at < ?"
-	sqlDeleteUserSessions      = "DELETE FROM user_sessions WHERE user_id = ?"
+	sqlDeleteUserSessions      = "DELETE FROM user_sessions WHERE user_id = ? OR impersonator_id = ?"
 )
 
 // UserSessionOption configures a UserSessionHandler.
@@ -52,9 +52,10 @@ func WithSessionClock(fn func() time.Time) UserSessionOption {
 }
 
 // UserSessionHandler persists HTTP sessions in the user_sessions table across
-// SQLite, PostgreSQL, and MySQL/MariaDB, indexing the authenticated user_id
-// extracted from the serialized session payload so InvalidateUserSessions can
-// immediately revoke all active sessions for a user across browsers/replicas.
+// SQLite, PostgreSQL, and MySQL/MariaDB, indexing both the authenticated user_id
+// and any active impersonator_id extracted from the serialized session payload so
+// InvalidateUserSessions can immediately revoke all active direct and
+// impersonating sessions for a user across browsers/replicas.
 type UserSessionHandler struct {
 	connProvider func() (*database.Connection, error)
 	mu           sync.RWMutex
@@ -183,10 +184,10 @@ func (h *UserSessionHandler) Read(ctx context.Context, id string) ([]byte, bool,
 	return data, found, nil
 }
 
-// Write inserts or updates session data, expires_at, and extracted user_id.
-// Respects SessionWrite.Loaded: a write-back to a session ID that was deleted,
-// invalidated, or expired while the request ran is ignored so logged-out or
-// password-reset sessions cannot be resurrected.
+// Write inserts or updates session data, expires_at, and extracted user_id and
+// impersonator_id. Respects SessionWrite.Loaded: a write-back to a session ID
+// that was deleted, invalidated, or expired while the request ran is ignored so
+// logged-out or password-reset sessions cannot be resurrected.
 func (h *UserSessionHandler) Write(ctx context.Context, id string, data []byte, w cakehttp.SessionWrite) error {
 	if id == "" {
 		return cakehttp.ErrEmptySessionID
@@ -203,34 +204,38 @@ func (h *UserSessionHandler) Write(ctx context.Context, id string, data []byte, 
 	ttlSec := max(int64(lifetime/time.Second), 0)
 	expiresAt := h.now().UTC().Unix() + ttlSec
 
-	var userIDArg any
-	if uid := extractSessionUserID(data); uid != "" {
-		userIDArg = uid
+	userID, impersonatorID := extractSessionIDs(data)
+	var userIDArg, impersonatorIDArg any
+	if userID != "" {
+		userIDArg = userID
+	}
+	if impersonatorID != "" {
+		impersonatorIDArg = impersonatorID
 	}
 	payload := string(data)
 
 	return retrySQLiteBusy(ctx, conn, func() error {
 		if w.Loaded {
-			_, eErr := conn.Execute(ctx, sqlUpdateSession, userIDArg, payload, expiresAt, id)
+			_, eErr := conn.Execute(ctx, sqlUpdateSession, userIDArg, impersonatorIDArg, payload, expiresAt, id)
 			return eErr
 		}
-		return upsertUnloadedSession(ctx, conn, id, userIDArg, payload, expiresAt)
+		return upsertUnloadedSession(ctx, conn, id, userIDArg, impersonatorIDArg, payload, expiresAt)
 	})
 }
 
-func upsertUnloadedSession(ctx context.Context, conn *database.Connection, id string, userIDArg any, payload string, expiresAt int64) error {
+func upsertUnloadedSession(ctx context.Context, conn *database.Connection, id string, userIDArg, impersonatorIDArg any, payload string, expiresAt int64) error {
 	switch conn.Driver().Name() {
 	case "Sqlite", "Postgres":
-		_, err := conn.Execute(ctx, sqlUpsertSessionOnConflict, id, userIDArg, payload, expiresAt)
+		_, err := conn.Execute(ctx, sqlUpsertSessionOnConflict, id, userIDArg, impersonatorIDArg, payload, expiresAt)
 		return err
 	case "Mysql":
-		_, err := conn.Execute(ctx, sqlUpsertSessionMySQL, id, userIDArg, payload, expiresAt, userIDArg, payload, expiresAt)
+		_, err := conn.Execute(ctx, sqlUpsertSessionMySQL, id, userIDArg, impersonatorIDArg, payload, expiresAt, userIDArg, impersonatorIDArg, payload, expiresAt)
 		return err
 	default:
-		_, iErr := conn.Execute(ctx, sqlInsertSession, id, userIDArg, payload, expiresAt)
+		_, iErr := conn.Execute(ctx, sqlInsertSession, id, userIDArg, impersonatorIDArg, payload, expiresAt)
 		if iErr != nil {
 			if existsNow, checkErr := sessionRowExists(ctx, conn, id); checkErr == nil && existsNow {
-				_, uErr := conn.Execute(ctx, sqlUpdateSession, userIDArg, payload, expiresAt, id)
+				_, uErr := conn.Execute(ctx, sqlUpdateSession, userIDArg, impersonatorIDArg, payload, expiresAt, id)
 				return uErr
 			}
 			return iErr
@@ -279,7 +284,8 @@ func (h *UserSessionHandler) GC(ctx context.Context, _ time.Duration) (int, erro
 }
 
 // InvalidateUserSessions implements authentication.SessionInvalidator by deleting
-// every session row belonging to userID from user_sessions.
+// every session row belonging to userID (either directly or as an impersonator)
+// from user_sessions.
 func (h *UserSessionHandler) InvalidateUserSessions(ctx context.Context, userID string) error {
 	uid := strings.TrimSpace(userID)
 	if uid == "" {
@@ -290,7 +296,7 @@ func (h *UserSessionHandler) InvalidateUserSessions(ctx context.Context, userID 
 		return err
 	}
 	return retrySQLiteBusy(ctx, conn, func() error {
-		_, eErr := conn.Execute(ctx, sqlDeleteUserSessions, uid)
+		_, eErr := conn.Execute(ctx, sqlDeleteUserSessions, uid, uid)
 		return eErr
 	})
 }
@@ -314,19 +320,22 @@ func sessionRowExists(ctx context.Context, conn *database.Connection, id string)
 	return true, rows.Err()
 }
 
-func extractSessionUserID(data []byte) string {
+func extractSessionIDs(data []byte) (userID, impersonatorID string) {
 	if len(data) == 0 {
-		return ""
+		return "", ""
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(data, &payload); err != nil {
+		return "", ""
+	}
+	return extractIdentityField(payload["Auth"]), extractIdentityField(payload["AuthImpersonate"])
+}
+
+func extractIdentityField(raw any) string {
+	if raw == nil {
 		return ""
 	}
-	rawAuth, ok := payload["Auth"]
-	if !ok || rawAuth == nil {
-		return ""
-	}
-	switch v := rawAuth.(type) {
+	switch v := raw.(type) {
 	case string:
 		return strings.TrimSpace(v)
 	case float64:

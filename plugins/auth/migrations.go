@@ -16,6 +16,8 @@ const (
 	MigrationVersionUserSessions int64 = 20260203000000
 	// MigrationVersionUserIdentities is the migration version for AuthCreateUserIdentitiesTable.
 	MigrationVersionUserIdentities int64 = 20260204000000
+	// MigrationVersionSessionImpersonator is the migration version for AuthAddSessionImpersonatorID.
+	MigrationVersionSessionImpersonator int64 = 20260205000000
 )
 
 // UserIdentitiesTable is the SQL table name storing linked external OAuth2
@@ -86,6 +88,21 @@ func (m *AuthCreateUserIdentitiesTable) Change(ctx context.Context) error {
 	return m.CreateUserIdentities.Change(ctx)
 }
 
+// AuthAddSessionImpersonatorID adds the nullable impersonator_id column and
+// index to user_sessions so password resets and super-admin revocations
+// invalidate active impersonation sessions as well as direct sessions.
+type AuthAddSessionImpersonatorID struct {
+	migrations.BaseMigration
+}
+
+// Change adds impersonator_id and idx_user_sessions_impersonator_id to user_sessions.
+func (m *AuthAddSessionImpersonatorID) Change(ctx context.Context) error {
+	return m.Table(UserSessionTable, nil).
+		AddColumn("impersonator_id", migrations.TypeString, migrations.Options{"limit": 255, "null": true}).
+		AddIndex([]string{"impersonator_id"}, migrations.Options{"name": "idx_user_sessions_impersonator_id"}).
+		Update(ctx)
+}
+
 // RegisterMigrations adds all plugins/auth migrations to src and returns src.
 func RegisterMigrations(src *migrations.Source) *migrations.Source {
 	if src == nil {
@@ -95,5 +112,6 @@ func RegisterMigrations(src *migrations.Source) *migrations.Source {
 		Add(MigrationVersionUsers, &AuthCreateUsersTable{}).
 		Add(MigrationVersionTokens, &AuthCreateTokensTable{}).
 		Add(MigrationVersionUserSessions, &AuthCreateUserSessionsTable{}).
-		Add(MigrationVersionUserIdentities, &AuthCreateUserIdentitiesTable{})
+		Add(MigrationVersionUserIdentities, &AuthCreateUserIdentitiesTable{}).
+		Add(MigrationVersionSessionImpersonator, &AuthAddSessionImpersonatorID{})
 }

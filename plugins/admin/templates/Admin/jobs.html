@@ -1,0 +1,89 @@
+{{assign "title" "Admin Jobs Queue"}}
+<section class="hero">
+  <div class="actions">
+    <span class="badge badge-accent">Background Jobs</span>
+  </div>
+  <h1>Jobs Queue Inspector</h1>
+  <p>
+    Pending: <strong>{{ .jobSummary.Pending }}</strong> &middot;
+    Running: <strong>{{ .jobSummary.Running }}</strong> &middot;
+    Retryable: <strong>{{ .jobSummary.Retryable }}</strong> &middot;
+    Completed: <strong>{{ .jobSummary.Completed }}</strong> &middot;
+    Dead: <strong>{{ .jobSummary.Dead }}</strong>
+  </p>
+  <div class="actions">
+    <a class="btn" href="/admin">Admin Overview</a>
+    <a class="btn{{ if eq .stateFilter "" }} btn-primary{{ end }}" href="/admin/jobs">All ({{ .jobSummary.Total }})</a>
+    <a class="btn{{ if eq .stateFilter "dead" }} btn-primary{{ end }}" href="/admin/jobs?state=dead">Dead ({{ .jobSummary.Dead }})</a>
+    <a class="btn{{ if eq .stateFilter "retryable" }} btn-primary{{ end }}" href="/admin/jobs?state=retryable">Retryable ({{ .jobSummary.Retryable }})</a>
+    <a class="btn{{ if eq .stateFilter "pending" }} btn-primary{{ end }}" href="/admin/jobs?state=pending">Pending ({{ .jobSummary.Pending }})</a>
+    <button
+      type="button"
+      class="btn"
+      hx-get="/admin/jobs{{ if .stateFilter }}?state={{ .stateFilter }}{{ end }}"
+      hx-target="#jobs-table-wrap"
+      hx-select="#jobs-table-wrap"
+      hx-swap="outerHTML"
+    >Refresh</button>
+  </div>
+</section>
+
+<section class="card" aria-label="Background jobs list">
+  <h2>Recent Jobs</h2>
+  {{ $csrf := .csrfToken }}
+  <div id="jobs-table-wrap" class="table-responsive">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Kind</th>
+          <th>Queue</th>
+          <th>State</th>
+          <th>Attempts</th>
+          <th>Last Error</th>
+          <th>Created</th>
+          <th>Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{ if .jobs }}
+          {{ range .jobs }}
+            <tr>
+              <td>{{ .ID }}</td>
+              <td><code>{{ .Kind }}</code></td>
+              <td>{{ .Queue }}</td>
+              <td>
+                {{ if eq .State "completed" }}
+                  <span class="badge badge-success">{{ .State }}</span>
+                {{ else if eq .State "dead" }}
+                  <span class="badge badge-danger">{{ .State }}</span>
+                {{ else if eq .State "retryable" }}
+                  <span class="badge badge-warning">{{ .State }}</span>
+                {{ else }}
+                  <span class="badge">{{ .State }}</span>
+                {{ end }}
+              </td>
+              <td>{{ .AttemptsText }}</td>
+              <td>{{ .LastError }}</td>
+              <td>{{ .CreatedLabel }}</td>
+              <td>
+                {{ if .CanRetry }}
+                  <form method="post" action="/admin/jobs/{{ .ID }}/retry" accept-charset="utf-8" class="nav-logout-form">
+                    <input type="hidden" name="_csrfToken" value="{{ $csrf }}">
+                    <button type="submit" class="btn btn-sm btn-primary">Retry</button>
+                  </form>
+                {{ else }}
+                  -
+                {{ end }}
+              </td>
+            </tr>
+          {{ end }}
+        {{ else }}
+          <tr>
+            <td colspan="8">No jobs found.</td>
+          </tr>
+        {{ end }}
+      </tbody>
+    </table>
+  </div>
+</section>

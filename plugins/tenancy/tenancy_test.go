@@ -1641,3 +1641,71 @@ func countOwners(mems []tenancy.Membership) int {
 	}
 	return owners
 }
+
+func TestAdminWorkspacesControllerDisablesAddAndDelete3DB(t *testing.T) {
+	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
+		ctx := context.Background()
+		users := newStubUserDirectory(
+			stubUser{id: "owner-1", email: "owner1@example.com", verified: true},
+			stubUser{id: "super-1", email: "super1@example.com", verified: true},
+		)
+		env := setupStandaloneTenancyEnv(t, dsn, users, mailer.NewMemoryTransport(), nil)
+
+		ws, _, err := env.plug.Store().CreateWorkspace(ctx, "owner-1", "Protected Org", "protected-org")
+		if err != nil {
+			t.Fatalf("%s: CreateWorkspace: %v", dialect, err)
+		}
+
+		factory := controller.NewFactory()
+		factory.Register("Admin/Workspaces", func() controller.Controller {
+			return env.plug.NewAdminWorkspacesController(func(c context.Context) error {
+				if uid, ok := c.Value(testUserContextKey{}).(string); !ok || uid != "super-1" {
+					return cakehttp.NewForbiddenError("Super-admin privileges are required.")
+				}
+				return nil
+			})
+		})
+		routes := routing.NewRouteCollection()
+		routing.NewRouteBuilder(routes, "/", nil).Prefix("Admin", nil, func(sr *routing.RouteBuilder) {
+			sr.Scope("/workspaces", map[string]string{"plugin": "", "controller": "Workspaces"}, func(rr *routing.RouteBuilder) {
+				rr.Connect("/add", map[string]string{"action": "add"}, routing.RouteOptions{Methods: []string{"GET", "POST"}})
+				rr.Connect("/delete/{id}", map[string]string{"action": "delete"}, routing.RouteOptions{
+					Patterns: map[string]string{"id": `[A-Za-z0-9_-]+`},
+					Pass:     []string{"id"},
+				})
+			})
+		})
+
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/admin/workspaces/add"},
+			{http.MethodPost, "/admin/workspaces/add"},
+			{http.MethodPost, "/admin/workspaces/delete/" + ws.ID},
+		} {
+			hr := httptest.NewRequest(tc.method, "http://example.test"+tc.path, nil)
+			hr.AddCookie(&http.Cookie{Name: testUserCookieName, Value: "super-1"})
+			p, pErr := routes.ParseRequest(cakehttp.NewServerRequest(hr))
+			if pErr != nil {
+				t.Fatalf("%s: ParseRequest(%s): %v", dialect, tc.path, pErr)
+			}
+			req := cakehttp.NewServerRequest(hr).
+				WithAttribute(routing.ParamsAttribute, p).
+				WithAttribute(routing.RoutesAttribute, routes)
+			if _, hErr := factory.Handle(req); cakehttp.ErrorStatus(hErr) != http.StatusForbidden {
+				t.Fatalf("%s: %s %s = %v, want 403", dialect, tc.method, tc.path, hErr)
+			}
+		}
+
+		// Workspace and its membership remain completely intact.
+		gotWS, err := env.plug.Store().FindWorkspaceByID(ctx, ws.ID)
+		if err != nil || gotWS == nil || gotWS.Slug != "protected-org" {
+			t.Fatalf("%s: workspace deleted or altered: %+v err=%v", dialect, gotWS, err)
+		}
+		mems, err := env.plug.Store().ListMemberships(ctx, ws.ID)
+		if err != nil || len(mems) != 1 || mems[0].UserID != "owner-1" {
+			t.Fatalf("%s: memberships altered: %+v err=%v", dialect, mems, err)
+		}
+	})
+}

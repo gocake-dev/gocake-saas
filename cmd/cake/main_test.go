@@ -51,6 +51,7 @@ func TestCakeCLICommands(t *testing.T) {
 		"AuthCreateTokensTable",
 		"AuthCreateUserSessionsTable",
 		"AuthCreateUserIdentitiesTable",
+		"AuthAddSessionImpersonatorID",
 		"TenancyCreateWorkspacesTable",
 		"TenancyCreateMembershipsTable",
 		"TenancyCreateWorkspaceInvitesTable",
@@ -74,7 +75,7 @@ func TestCakeCLICommands(t *testing.T) {
 	if len(report.Routes) == 0 || len(report.Controllers) == 0 {
 		t.Fatalf("expected non-empty routes and controllers: routes=%d controllers=%d", len(report.Routes), len(report.Controllers))
 	}
-	if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 13 || len(report.Migrations.Pending) != 0 {
+	if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 14 || len(report.Migrations.Pending) != 0 {
 		t.Fatalf("unexpected inspect migrations: %+v", report.Migrations)
 	}
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/gocake-dev/gocake/view"
 
 	"github.com/gocake-dev/gocake-saas/plugins/activity"
+	"github.com/gocake-dev/gocake-saas/plugins/admin"
 	"github.com/gocake-dev/gocake-saas/plugins/auth"
 	"github.com/gocake-dev/gocake-saas/plugins/billing"
 	"github.com/gocake-dev/gocake-saas/plugins/tenancy"
@@ -176,6 +177,14 @@ func WithBillingConfig(cfg billing.Config) Option {
 	}
 }
 
+// WithAdminConfig overrides the default configuration passed to plugins/admin.
+func WithAdminConfig(cfg admin.Config) Option {
+	return func(a *Application) {
+		cp := cfg
+		a.adminConfig = &cp
+	}
+}
+
 // WithAllowDevBillingInProd permits booting with DevBillingProvider when
 // DEBUG=false (for tests and non-serving CLI inspection/migration commands).
 func WithAllowDevBillingInProd() Option {
@@ -221,6 +230,8 @@ type Application struct {
 	activityPlugin        *activity.Plugin
 	billingConfig         *billing.Config
 	billingPlugin         *billing.Plugin
+	adminConfig           *admin.Config
+	adminPlugin           *admin.Plugin
 	allowDevBillingInProd bool
 
 	jobRegistry  *jobs.Registry
@@ -288,16 +299,24 @@ var (
 	_ ControllersPlugin    = (*billing.Plugin)(nil)
 	_ JobsPlugin           = (*billing.Plugin)(nil)
 	_ routing.RoutesPlugin = (*billing.Plugin)(nil)
+
+	_ core.Plugin               = (*admin.Plugin)(nil)
+	_ TemplatesPlugin           = (*admin.Plugin)(nil)
+	_ ControllersPlugin         = (*admin.Plugin)(nil)
+	_ console.ConsolePlugin     = (*admin.Plugin)(nil)
+	_ routing.RoutesPlugin      = (*admin.Plugin)(nil)
+	_ cakehttp.MiddlewarePlugin = (*admin.Plugin)(nil)
 )
 
 // New constructs an Application with embedded assets, embedded templates,
 // default Home routing, framework migrations, job registry, and optional plugins.
 func New(opts ...Option) (*Application, error) {
 	view.RegisterViewClass("App", appHTMLView{})
+	registerSaasTemplateSet()
 
 	debug := parseEnvBool(os.Getenv("DEBUG"))
 	routes := routing.NewRouteCollection()
-	tmpl := view.NewTemplates(templates.FS, debug)
+	tmpl := view.NewTemplates(templates.FS, debug).UseTemplateSet(saasTemplateSetName)
 	tmpl.AddHelper("identity", func(v *view.View) any {
 		return authentication.NewIdentityHelper(v, authentication.IdentityHelperConfig{})
 	})
@@ -325,6 +344,9 @@ func New(opts ...Option) (*Application, error) {
 		wiredJobs:        map[string]bool{},
 		wiredRealtime:    map[string]bool{},
 	}
+	tmpl.AddHelper("appNav", func(v *view.View) any {
+		return app.newNavHelper(v)
+	})
 
 	for _, opt := range opts {
 		if opt != nil {
@@ -363,9 +385,12 @@ func New(opts ...Option) (*Application, error) {
 	if err := app.mountDefaultBillingPlugin(); err != nil {
 		return nil, err
 	}
+	if err := app.mountDefaultAdminPlugin(); err != nil {
+		return nil, err
+	}
 
 	for _, p := range app.pendingPlugins {
-		if p.Name() == auth.PluginName || p.Name() == tenancy.PluginName || p.Name() == activity.PluginName || p.Name() == billing.PluginName {
+		if p.Name() == auth.PluginName || p.Name() == tenancy.PluginName || p.Name() == activity.PluginName || p.Name() == billing.PluginName || p.Name() == admin.PluginName {
 			continue
 		}
 		if err := app.AddPlugin(p); err != nil {
@@ -459,6 +484,9 @@ func (a *Application) mountDefaultTenancyPlugin() error {
 	}
 	if cfg.CurrentUserIDFromRequest == nil {
 		cfg.CurrentUserIDFromRequest = auth.CurrentUserIDFromRequest
+	}
+	if cfg.WithUserID == nil {
+		cfg.WithUserID = auth.WithUserID
 	}
 	if cfg.Users == nil && a.authPlugin != nil {
 		cfg.Users = a.authPlugin
@@ -603,6 +631,9 @@ func (a *Application) mountDefaultBillingPlugin() error {
 	if cfg.CurrentUserIDFromRequest == nil {
 		cfg.CurrentUserIDFromRequest = auth.CurrentUserIDFromRequest
 	}
+	if cfg.WithUserID == nil {
+		cfg.WithUserID = auth.WithUserID
+	}
 	if cfg.Tenant == nil {
 		cfg.Tenant = func(ctx context.Context) (wsID, slug, role string, ok bool) {
 			ws, mem, found := tenancy.CurrentWorkspace(ctx)
@@ -701,6 +732,223 @@ func (a *Application) mountDefaultBillingPlugin() error {
 		a.tenancyPlugin.SetSeatLimit(billingPlug.SeatLimit)
 	}
 	return nil
+}
+
+const (
+	adminAuthSessionKey        = "Auth"
+	adminImpersonateSessionKey = "AuthImpersonate"
+)
+
+func (a *Application) mountDefaultAdminPlugin() error {
+	for _, p := range a.pendingPlugins {
+		if p.Name() == admin.PluginName {
+			if ap, ok := p.(*admin.Plugin); ok {
+				a.adminPlugin = ap
+				a.mountDefaultAdminResources(ap)
+			}
+			if err := a.AddPlugin(p); err != nil {
+				return fmt.Errorf("plugin %s: %w", p.Name(), err)
+			}
+			return nil
+		}
+	}
+
+	var cfg admin.Config
+	if a.adminConfig != nil {
+		cfg = *a.adminConfig
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = a.logger
+	}
+	if cfg.CurrentUserID == nil {
+		cfg.CurrentUserID = auth.CurrentUserID
+	}
+	if cfg.CurrentUserIDFromRequest == nil {
+		cfg.CurrentUserIDFromRequest = auth.CurrentUserIDFromRequest
+	}
+	if cfg.IsSuperAdmin == nil && a.authPlugin != nil {
+		ap := a.authPlugin
+		cfg.IsSuperAdmin = func(ctx context.Context, userID string) (bool, error) {
+			isSuper, err := ap.IsSuperAdmin(ctx, userID)
+			if errors.Is(err, auth.ErrUserNotFound) {
+				return false, fmt.Errorf("%w: %w", admin.ErrUserNotFound, err)
+			}
+			return isSuper, err
+		}
+	}
+	if cfg.SetSuperAdminByEmail == nil && a.authPlugin != nil {
+		ap := a.authPlugin
+		cfg.SetSuperAdminByEmail = func(ctx context.Context, email string, grant bool) error {
+			err := ap.SetSuperAdminByEmail(ctx, email, grant)
+			if errors.Is(err, auth.ErrUserNotFound) {
+				return fmt.Errorf("%w: %w", admin.ErrUserNotFound, err)
+			}
+			return err
+		}
+	}
+	if cfg.Impersonate == nil {
+		cfg.Impersonate = a.adminImpersonate
+	}
+	if cfg.StopImpersonating == nil {
+		cfg.StopImpersonating = a.adminStopImpersonating
+	}
+	if cfg.ImpersonatorID == nil {
+		cfg.ImpersonatorID = a.adminImpersonatorID
+	}
+	if cfg.DestroySession == nil {
+		cfg.DestroySession = a.adminDestroySession
+	}
+	customAudit := cfg.Audit
+	cfg.Audit = func(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
+		var firstErr error
+		if err := a.recordAdminAudit(ctx, wsID, actorID, verb, object, meta); err != nil {
+			firstErr = err
+		}
+		if customAudit != nil {
+			if err := customAudit(ctx, wsID, actorID, verb, object, meta); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	}
+
+	adminPlug := admin.New(cfg)
+	a.adminPlugin = adminPlug
+	a.mountDefaultAdminResources(adminPlug)
+	if err := a.AddPlugin(adminPlug); err != nil {
+		return fmt.Errorf("plugin %s: %w", adminPlug.Name(), err)
+	}
+	return nil
+}
+
+func (a *Application) mountDefaultAdminResources(adminPlug *admin.Plugin) {
+	if adminPlug == nil {
+		return
+	}
+	if a.authPlugin != nil {
+		ap := a.authPlugin
+		adminPlug.Mount("users", "Users", func() controller.Controller {
+			return ap.NewAdminUsersController(adminPlug.RequireSuperAdmin)
+		})
+	}
+	if a.tenancyPlugin != nil {
+		tp := a.tenancyPlugin
+		adminPlug.Mount("workspaces", "Workspaces", func() controller.Controller {
+			return tp.NewAdminWorkspacesController(adminPlug.RequireSuperAdmin)
+		})
+	}
+	if a.billingPlugin != nil {
+		bp := a.billingPlugin
+		adminPlug.Mount("subscriptions", "Subscriptions", func() controller.Controller {
+			return bp.NewAdminSubscriptionsController(adminPlug.RequireSuperAdmin)
+		})
+	}
+}
+
+func (a *Application) adminImpersonatorID(req *cakehttp.ServerRequest) (string, bool) {
+	if req == nil || req.Session() == nil {
+		return "", false
+	}
+	raw := req.Session().Read(adminImpersonateSessionKey)
+	if raw == nil {
+		return "", false
+	}
+	s := strings.TrimSpace(fmt.Sprint(raw))
+	if s == "" || s == "<nil>" {
+		return "", false
+	}
+	return s, true
+}
+
+func (a *Application) adminImpersonate(req *cakehttp.ServerRequest, targetUserID string) error {
+	if req == nil || req.Session() == nil {
+		return errors.New("admin: active session is required for impersonation")
+	}
+	actorID, ok := auth.CurrentUserIDFromRequest(req)
+	if !ok {
+		return admin.ErrUnauthenticated
+	}
+	targetID := strings.TrimSpace(targetUserID)
+	if targetID == "" {
+		return admin.ErrUserNotFound
+	}
+	if targetID == actorID {
+		return admin.ErrSelfImpersonation
+	}
+	if a.authPlugin != nil {
+		isSuper, err := a.authPlugin.IsSuperAdmin(req.Context(), targetID)
+		if err != nil {
+			if errors.Is(err, auth.ErrUserNotFound) {
+				return fmt.Errorf("%w: %w", admin.ErrUserNotFound, err)
+			}
+			return err
+		}
+		if isSuper {
+			return admin.ErrCannotImpersonateSuperAdmin
+		}
+	}
+
+	sess := req.Session()
+	if err := sess.Start(); err != nil {
+		return err
+	}
+	if sess.Check(adminImpersonateSessionKey) {
+		return admin.ErrAlreadyImpersonating
+	}
+	sess.Write(adminImpersonateSessionKey, actorID)
+	sess.Write(adminAuthSessionKey, targetID)
+	sess.SetIdentified(true)
+	sess.Renew()
+	return sess.Err()
+}
+
+func (a *Application) adminStopImpersonating(req *cakehttp.ServerRequest) error {
+	if req == nil || req.Session() == nil {
+		return admin.ErrNotImpersonating
+	}
+	sess := req.Session()
+	if err := sess.Start(); err != nil {
+		return err
+	}
+	impersonatorID, ok := a.adminImpersonatorID(req)
+	if !ok {
+		return admin.ErrNotImpersonating
+	}
+	sess.Write(adminAuthSessionKey, impersonatorID)
+	sess.Delete(adminImpersonateSessionKey)
+	sess.SetIdentified(true)
+	sess.Renew()
+	return sess.Err()
+}
+
+func (a *Application) adminDestroySession(req *cakehttp.ServerRequest) error {
+	if req == nil || req.Session() == nil {
+		return nil
+	}
+	sess := req.Session()
+	if err := sess.Start(); err != nil {
+		sess.Destroy()
+		return err
+	}
+	sess.Delete(adminAuthSessionKey)
+	sess.Delete(adminImpersonateSessionKey)
+	sess.SetIdentified(false)
+	sess.Destroy()
+	return sess.Err()
+}
+
+// Admin returns the mounted admin plugin instance, or nil if replaced by a
+// non-*admin.Plugin plugin under the Admin name.
+func (a *Application) Admin() *admin.Plugin {
+	return a.adminPlugin
+}
+
+func (a *Application) recordAdminAudit(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
+	a.logger.InfoContext(ctx, "admin audit event", "verb", verb, "actor_id", actorID, "object", object)
+	if a.activityPlugin == nil || strings.TrimSpace(wsID) == "" {
+		return nil
+	}
+	return a.activityPlugin.Record(ctx, wsID, actorID, verb, object, meta)
 }
 
 // Auth returns the mounted authentication plugin instance, or nil if replaced

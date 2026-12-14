@@ -250,6 +250,7 @@ type Config struct {
 	TenantFromRequest        TenantFromRequestFunc
 	CurrentUserID            CurrentUserIDFunc
 	CurrentUserIDFromRequest CurrentUserIDFromRequestFunc
+	WithUserID               func(ctx context.Context, userID string) context.Context
 	SeatUsage                SeatUsageFunc
 	Audit                    AuditFunc
 	Catalog                  *PlanCatalog
