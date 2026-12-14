@@ -3,6 +3,7 @@ package app_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"html"
 	"io"
 	"io/fs"
@@ -10,9 +11,12 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -33,7 +37,7 @@ import (
 	"github.com/gocake-dev/gocake/view"
 
 	"github.com/gocake-dev/gocake-saas/internal/app"
-	"github.com/gocake-dev/gocake-saas/internal/testutil"
+	"github.com/gocake-dev/gocake-saas/testutil"
 )
 
 var (
@@ -46,7 +50,21 @@ type testEchoPlugin struct {
 	*core.BasePlugin
 	jobRan     chan string
 	rtReceived chan string
+
+	mu    sync.Mutex
+	order []string
 }
+
+var (
+	_ core.ServicesPlugin   = (*testEchoPlugin)(nil)
+	_ core.BootstrapPlugin  = (*testEchoPlugin)(nil)
+	_ app.MigrationsPlugin  = (*testEchoPlugin)(nil)
+	_ app.TemplatesPlugin   = (*testEchoPlugin)(nil)
+	_ app.ControllersPlugin = (*testEchoPlugin)(nil)
+	_ routing.RoutesPlugin  = (*testEchoPlugin)(nil)
+	_ app.JobsPlugin        = (*testEchoPlugin)(nil)
+	_ app.RealtimePlugin    = (*testEchoPlugin)(nil)
+)
 
 func newTestEchoPlugin(hooks map[core.Hook]bool) *testEchoPlugin {
 	return &testEchoPlugin{
@@ -57,6 +75,28 @@ func newTestEchoPlugin(hooks map[core.Hook]bool) *testEchoPlugin {
 		jobRan:     make(chan string, 4),
 		rtReceived: make(chan string, 4),
 	}
+}
+
+func (p *testEchoPlugin) record(step string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.order = append(p.order, step)
+}
+
+func (p *testEchoPlugin) hookOrder() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.order)
+}
+
+func (p *testEchoPlugin) Services(_ context.Context, _ *core.Container) error {
+	p.record("Services")
+	return nil
+}
+
+func (p *testEchoPlugin) Bootstrap(_ context.Context, _ *core.PluginCollection) error {
+	p.record("Bootstrap")
+	return nil
 }
 
 func (p *testEchoPlugin) RegisterMigrations(src *migrations.Source) {
@@ -78,9 +118,11 @@ func (p *testEchoPlugin) RegisterControllers(factory *controller.Factory) {
 func (p *testEchoPlugin) Routes(routes *routing.RouteBuilder) {
 	routes.Connect("/echo", map[string]string{"controller": "Echo", "action": "ping"}, routing.RouteOptions{})
 	routes.Connect("/webhooks/test", map[string]string{"controller": "Echo", "action": "webhook"}, routing.RouteOptions{})
+	routes.Connect("/session-test", map[string]string{"controller": "Echo", "action": "sessionTest"}, routing.RouteOptions{})
 }
 
 func (p *testEchoPlugin) RegisterJobs(_ *jobs.Queue, reg *jobs.Registry, _ *jobs.Scheduler) error {
+	p.record("RegisterJobs")
 	jobs.Register(reg, "echo.ping", func(_ context.Context, payload map[string]string) error {
 		p.jobRan <- payload["msg"]
 		return nil
@@ -89,6 +131,7 @@ func (p *testEchoPlugin) RegisterJobs(_ *jobs.Queue, reg *jobs.Registry, _ *jobs
 }
 
 func (p *testEchoPlugin) RegisterRealtime(hub *realtime.Hub) error {
+	p.record("RegisterRealtime")
 	ch, unsub, err := hub.Subscribe(context.Background(), "echo:events")
 	if err != nil {
 		return err
@@ -135,6 +178,24 @@ func (c *echoController) Webhook(_ context.Context) error {
 	return nil
 }
 
+func (c *echoController) SessionTest(_ context.Context) error {
+	c.Request().Session().Write("user", "alice")
+	c.DisableAutoRender()
+	c.Response().SetStatus(http.StatusOK).SetBody("session-ok")
+	return nil
+}
+
+func newTestApp(t *testing.T, opts ...app.Option) *app.Application {
+	t.Helper()
+	base := []app.Option{app.WithLogger(slog.New(slog.DiscardHandler))}
+	a, err := app.New(append(base, opts...)...)
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	return a
+}
+
 func TestApplicationEndToEndMultiDB(t *testing.T) {
 	testutil.RunDBs(t, func(t *testing.T, dialect, dsn string) {
 		testutil.SetDefaultDSN(t, dsn)
@@ -146,13 +207,12 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 
 		memMailer := mailer.NewMemoryTransport()
 		plug := newTestEchoPlugin(nil)
-		a := app.New(
+		a := newTestApp(t,
 			app.WithAppName("Acme SaaS"),
 			app.WithPlugins(plug),
 			app.WithMailerTransport(memMailer),
 			app.WithCSRFExemptPaths("/webhooks/test"),
 		)
-		t.Cleanup(func() { _ = a.Close() })
 
 		runCLI := func(args ...string) string {
 			t.Helper()
@@ -185,6 +245,9 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		if err := a.Bootstrap(context.Background()); err != nil {
 			t.Fatalf("%s: Bootstrap: %v", dialect, err)
 		}
+		if err := a.InitRealtime(context.Background()); err != nil {
+			t.Fatalf("%s: InitRealtime: %v", dialect, err)
+		}
 
 		srvCfg, err := a.ServerConfig()
 		if err != nil {
@@ -199,7 +262,7 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		}
 		client := &http.Client{Jar: jar}
 
-		// 1. GET / renders layout with CSP nonce, CSRF hx-headers, and no unsafe-eval.
+		// 1. GET / renders layout with CSP nonce, form-action 'self', CSRF hx-headers, and no unsafe-eval.
 		resp1, body1 := mustGet(t, client, srv.URL+"/")
 		if resp1.StatusCode != http.StatusOK {
 			t.Fatalf("%s: GET /: status=%d body=%s", dialect, resp1.StatusCode, body1)
@@ -208,6 +271,9 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		if strings.Contains(csp1, "unsafe-eval") {
 			t.Fatalf("%s: CSP contains unsafe-eval: %q", dialect, csp1)
 		}
+		if !strings.Contains(csp1, "form-action 'self'") {
+			t.Fatalf("%s: CSP missing form-action 'self': %q", dialect, csp1)
+		}
 		if !strings.Contains(csp1, "script-src 'self' 'nonce-") || strings.Contains(csp1, "script-src 'self' 'unsafe-inline'") {
 			t.Fatalf("%s: unexpected script-src in CSP: %q", dialect, csp1)
 		}
@@ -215,8 +281,9 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		if len(nonceMatch1) != 2 || nonceMatch1[1] == "" {
 			t.Fatalf("%s: missing script nonce in HTML body:\n%s", dialect, body1)
 		}
-		if !strings.Contains(csp1, "'nonce-"+nonceMatch1[1]+"'") {
-			t.Fatalf("%s: script nonce %q missing from CSP header %q", dialect, nonceMatch1[1], csp1)
+		nonce1 := html.UnescapeString(nonceMatch1[1])
+		if !strings.Contains(csp1, "'nonce-"+nonce1+"'") {
+			t.Fatalf("%s: script nonce %q missing from CSP header %q", dialect, nonce1, csp1)
 		}
 		if !strings.Contains(body1, "Acme SaaS") {
 			t.Fatalf("%s: expected appName in landing page body", dialect)
@@ -238,8 +305,8 @@ func TestApplicationEndToEndMultiDB(t *testing.T) {
 		// Second GET / must mint a distinct per-request CSP nonce.
 		_, body2 := mustGet(t, client, srv.URL+"/")
 		nonceMatch2 := scriptNonceRe.FindStringSubmatch(body2)
-		if len(nonceMatch2) != 2 || nonceMatch2[1] == nonceMatch1[1] {
-			t.Fatalf("%s: expected distinct per-request nonces, got %q and %q", dialect, nonceMatch1[1], nonceMatch2[1])
+		if len(nonceMatch2) != 2 || html.UnescapeString(nonceMatch2[1]) == nonce1 {
+			t.Fatalf("%s: expected distinct per-request nonces, got %q and %q", dialect, nonce1, nonceMatch2)
 		}
 
 		// 2. Health and readiness endpoints.
@@ -365,8 +432,7 @@ func TestReadyzHidesDBErrorDetails(t *testing.T) {
 	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
 	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
 
-	a := app.New()
-	t.Cleanup(func() { _ = a.Close() })
+	a := newTestApp(t)
 	if err := a.Bootstrap(context.Background()); err != nil {
 		t.Fatalf("Bootstrap: %v", err)
 	}
@@ -406,8 +472,7 @@ func TestBaseURLEnvAndServerConfig(t *testing.T) {
 		_ = routing.SetFullBaseURL("")
 	})
 
-	a := app.New()
-	t.Cleanup(func() { _ = a.Close() })
+	a := newTestApp(t)
 
 	t.Setenv("APP_FULL_BASE_URL", "https://full.example.com")
 	t.Setenv("APP_BASE_URL", "https://legacy.example.com")
@@ -448,10 +513,15 @@ func TestDBPollBrokerAndPluginHelpers(t *testing.T) {
 	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
 	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
 
-	a := app.New(app.WithDBPollBroker(realtime.WithDBPollEnsureSchema(true)))
-	t.Cleanup(func() { _ = a.Close() })
+	a := newTestApp(t, app.WithDBPollBroker(realtime.WithDBPollEnsureSchema(true)))
 	if err := a.Bootstrap(context.Background()); err != nil {
-		t.Fatalf("Bootstrap with DBPollBroker: %v", err)
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	if a.Hub() != nil {
+		t.Fatal("expected Hub() to be nil after Bootstrap until InitRealtime is called")
+	}
+	if err := a.InitRealtime(context.Background()); err != nil {
+		t.Fatalf("InitRealtime with DBPollBroker: %v", err)
 	}
 
 	ch, unsub, err := a.Hub().Subscribe(context.Background(), "tenant:1")
@@ -501,6 +571,407 @@ func TestDBPollBrokerAndPluginHelpers(t *testing.T) {
 	}
 	if err := app.PluginRealtime(pc, a.Hub()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMigrationsMigrateWithDBPollOnFreshSQLite(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fresh-dbpoll.sqlite")
+	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
+	t.Setenv("REALTIME_BROKER", "dbpoll")
+
+	a := newTestApp(t, app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"))
+
+	out := consoletest.NewStubOutput()
+	errOut := consoletest.NewStubOutput()
+	cio := console.NewConsoleIo(out, errOut, nil)
+	code, err := console.NewCommandRunner(a, "cake").Run(
+		context.Background(),
+		[]string{"cake", "migrations", "migrate", "--no-lock"},
+		cio,
+	)
+	if err != nil || code != console.CodeSuccess {
+		t.Fatalf("cake migrations migrate with REALTIME_BROKER=dbpoll: code=%d err=%v out=%s errOut=%s", code, err, out.Output(), errOut.Output())
+	}
+	if !strings.Contains(out.Output(), "CreateRealtimeEventsTable") {
+		t.Fatalf("expected CreateRealtimeEventsTable in output:\n%s", out.Output())
+	}
+	if a.Hub() != nil {
+		t.Fatal("expected Hub() to remain nil after CLI migrations migrate")
+	}
+
+	// After migrations create gocake_realtime_events, InitRealtime starts DBPollBroker cleanly.
+	if err := a.InitRealtime(context.Background()); err != nil {
+		t.Fatalf("InitRealtime after migrations: %v", err)
+	}
+	if a.Hub() == nil {
+		t.Fatal("expected non-nil Hub after InitRealtime")
+	}
+	if _, ok := a.Hub().Broker().(*realtime.DBPollBroker); !ok {
+		t.Fatalf("expected *realtime.DBPollBroker, got %T", a.Hub().Broker())
+	}
+	ch, unsub, err := a.Hub().Subscribe(context.Background(), "orders:1")
+	if err != nil {
+		t.Fatalf("Hub.Subscribe: %v", err)
+	}
+	defer unsub()
+	if err := a.Hub().Publish(context.Background(), "orders:1", realtime.Event{Name: "order.created"}); err != nil {
+		t.Fatalf("Hub.Publish: %v", err)
+	}
+	select {
+	case ev := <-ch:
+		if ev.Name != "order.created" {
+			t.Fatalf("event name = %q, want order.created", ev.Name)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for DBPollBroker event after migrations")
+	}
+}
+
+type recordingHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r.Clone())
+	return nil
+}
+func (h *recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *recordingHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestDefaultLoggerDoesNotDiscardErrors(t *testing.T) {
+	orig := slog.Default()
+	rec := &recordingHandler{}
+	slog.SetDefault(slog.New(rec))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+
+	a, err := app.New(app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"))
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+
+	a.Logger().Error("boom", "code", 500)
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.records) != 1 || rec.records[0].Message != "boom" {
+		t.Fatalf("expected error log to reach slog.Default(), got %+v", rec.records)
+	}
+}
+
+func TestSecuritySaltProductionGuard(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+	t.Setenv("SECURITY_SALT", "")
+	t.Setenv("GOCAKE_DEV_PORT", "")
+
+	// DEBUG=false with empty SECURITY_SALT must return an explicit error and never write tmp/security-salt.
+	t.Setenv("DEBUG", "false")
+	if _, err := app.New(); err == nil {
+		t.Fatal("expected New() with DEBUG=false and empty SECURITY_SALT to return an error")
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "tmp", "security-salt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tmp/security-salt must not be created when DEBUG=false (stat err=%v)", err)
+	}
+
+	// Empty DEBUG also defaults to false.
+	t.Setenv("DEBUG", "")
+	if _, err := app.New(); err == nil {
+		t.Fatal("expected New() with unset DEBUG and empty SECURITY_SALT to return an error")
+	}
+
+	// Explicit WithSecuritySalt succeeds in DEBUG=false without writing tmp/security-salt.
+	a, err := app.New(app.WithSecuritySalt("explicit-test-salt-at-least-32-chars-long-00"))
+	if err != nil {
+		t.Fatalf("New with WithSecuritySalt: %v", err)
+	}
+	testutil.SetDefaultDSN(t, "sqlite:///"+filepath.Join(tmpDir, "salt-opt.sqlite"))
+	if err := a.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap with WithSecuritySalt: %v", err)
+	}
+	_ = a.Close()
+	if _, err := os.Stat(filepath.Join(tmpDir, "tmp", "security-salt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tmp/security-salt must not be created with WithSecuritySalt (stat err=%v)", err)
+	}
+
+	// DEBUG=true permits dev salt creation.
+	t.Setenv("DEBUG", "true")
+	devApp, err := app.New()
+	if err != nil {
+		t.Fatalf("New with DEBUG=true: %v", err)
+	}
+	t.Cleanup(func() { _ = devApp.Close() })
+	if err := devApp.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap with DEBUG=true: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmpDir, "tmp", "security-salt")); err != nil {
+		t.Fatalf("expected tmp/security-salt in DEBUG=true mode: %v", err)
+	}
+
+	// GOCAKE_DEV_PORT != "" permits dev fallback even when DEBUG=false.
+	t.Setenv("DEBUG", "false")
+	t.Setenv("GOCAKE_DEV_PORT", "8765")
+	devPortApp, err := app.New()
+	if err != nil {
+		t.Fatalf("New with GOCAKE_DEV_PORT: %v", err)
+	}
+	_ = devPortApp.Close()
+}
+
+func TestAddPluginErrorsHookOrderingAndMiddlewareSafety(t *testing.T) {
+	// Duplicate plugin names must fail loudly in New.
+	p1 := newTestEchoPlugin(nil)
+	p2 := newTestEchoPlugin(nil)
+	if _, err := app.New(
+		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithPlugins(p1, p2),
+	); err == nil || !errors.Is(err, core.ErrPluginExists) {
+		t.Fatalf("expected ErrPluginExists on duplicate plugins, got %v", err)
+	}
+
+	// Invalid trusted origin must fail in New instead of producing a nil middleware.
+	if _, err := app.New(
+		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithTrustedOrigins("not-a-valid-origin"),
+	); err == nil {
+		t.Fatal("expected error for invalid trusted origin in New")
+	}
+
+	// Services and Bootstrap hooks must run BEFORE RegisterJobs and RegisterRealtime.
+	dbPath := filepath.Join(t.TempDir(), "order.sqlite")
+	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
+	orderedPlug := newTestEchoPlugin(nil)
+	a := newTestApp(t,
+		app.WithSecuritySalt("test-salt-at-least-32-characters-long-for-hmac-99"),
+		app.WithPlugins(orderedPlug),
+	)
+	if err := a.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	if err := a.InitRealtime(context.Background()); err != nil {
+		t.Fatalf("InitRealtime: %v", err)
+	}
+	wantOrder := []string{"Services", "Bootstrap", "RegisterJobs", "RegisterRealtime"}
+	if got := orderedPlug.hookOrder(); !slices.Equal(got, wantOrder) {
+		t.Fatalf("plugin hook order = %v, want %v", got, wantOrder)
+	}
+}
+
+type syncStubOutput struct {
+	mu sync.Mutex
+	*consoletest.StubOutput
+}
+
+func (s *syncStubOutput) WriteLines(lines []string, newlines int) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.StubOutput.WriteLines(lines, newlines)
+}
+
+func (s *syncStubOutput) text() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Output()
+}
+
+type spySessionHandler struct {
+	mu     sync.Mutex
+	writes int
+	inner  cakehttp.SessionHandler
+}
+
+func newSpySessionHandler() *spySessionHandler {
+	return &spySessionHandler{inner: cakehttp.NewMemorySessionHandler()}
+}
+
+func (s *spySessionHandler) Read(ctx context.Context, id string) ([]byte, bool, error) {
+	return s.inner.Read(ctx, id)
+}
+
+func (s *spySessionHandler) Write(ctx context.Context, id string, data []byte, w cakehttp.SessionWrite) error {
+	s.mu.Lock()
+	s.writes++
+	s.mu.Unlock()
+	return s.inner.Write(ctx, id, data, w)
+}
+
+func (s *spySessionHandler) Destroy(ctx context.Context, id string) error {
+	return s.inner.Destroy(ctx, id)
+}
+
+func (s *spySessionHandler) GC(ctx context.Context, maxLifetime time.Duration) (int, error) {
+	return s.inner.GC(ctx, maxLifetime)
+}
+
+func (s *spySessionHandler) writeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writes
+}
+
+func TestServerCommandUsesServerConfigAndGracefulShutdown(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "server-cmd.sqlite")
+	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
+	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1/32")
+	t.Setenv("EMBEDDED_WORKER", "true")
+
+	sessHandler := newSpySessionHandler()
+	plug := newTestEchoPlugin(nil)
+	a := newTestApp(t,
+		app.WithPlugins(plug),
+		app.WithSessionHandler(sessHandler),
+	)
+
+	// Migrate first so embedded worker and DBPoll/jobs tables exist.
+	migOut := consoletest.NewStubOutput()
+	code, err := console.NewCommandRunner(a, "cake").Run(
+		context.Background(),
+		[]string{"cake", "migrations", "migrate", "--no-lock"},
+		console.NewConsoleIo(migOut, consoletest.NewStubOutput(), nil),
+	)
+	if err != nil || code != console.CodeSuccess {
+		t.Fatalf("migrations migrate: code=%d err=%v", code, err)
+	}
+
+	out := &syncStubOutput{StubOutput: consoletest.NewStubOutput()}
+	errOut := &syncStubOutput{StubOutput: consoletest.NewStubOutput()}
+	cio := console.NewConsoleIo(out, errOut, nil)
+
+	srvCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	type runRes struct {
+		code int
+		err  error
+	}
+	done := make(chan runRes, 1)
+	go func() {
+		c, runErr := console.NewCommandRunner(a, "cake").Run(
+			srvCtx,
+			[]string{"cake", "server", "-H", "127.0.0.1", "-p", "0"},
+			cio,
+		)
+		done <- runRes{code: c, err: runErr}
+	}()
+
+	var baseURL string
+	re := regexp.MustCompile(`running at (http://[^ ]+/)`)
+	for deadline := time.Now().Add(10 * time.Second); baseURL == "" && time.Now().Before(deadline); {
+		if m := re.FindStringSubmatch(out.text()); m != nil {
+			baseURL = strings.TrimRight(m[1], "/")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if baseURL == "" {
+		t.Fatalf("server did not start; out=%q err=%q", out.text(), errOut.text())
+	}
+
+	// Request with X-Forwarded-Proto: https from trusted proxy 127.0.0.1 should
+	// use custom SessionHandler from a.ServerConfig() and mark session cookie Secure.
+	req, err := http.NewRequest(http.MethodGet, baseURL+"/session-test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Forwarded-Proto", "https")
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatalf("GET /session-test: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(bodyBytes) != "session-ok" {
+		t.Fatalf("GET /session-test = %d %q", resp.StatusCode, string(bodyBytes))
+	}
+	if sessHandler.writeCount() == 0 {
+		t.Fatal("expected custom SessionHandler from ServerConfig() to be used by cake server")
+	}
+	foundSecureSession := false
+	for _, c := range resp.Cookies() {
+		if c.Name == cakehttp.DefaultSessionCookie && c.Secure {
+			foundSecureSession = true
+		}
+	}
+	if !foundSecureSession {
+		t.Fatalf("expected Secure session cookie via TRUSTED_PROXIES, got cookies=%+v", resp.Cookies())
+	}
+
+	// Embedded worker should process enqueued job while server is running.
+	if _, err := a.JobQueue().Enqueue(context.Background(), "echo.ping", map[string]string{"msg": "worker-ok"}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	select {
+	case got := <-plug.jobRan:
+		if got != "worker-ok" {
+			t.Fatalf("embedded worker got %q, want worker-ok", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for embedded worker to process job")
+	}
+
+	// Cancel context and verify graceful shutdown closes hub and exits cleanly.
+	cancel()
+	select {
+	case res := <-done:
+		if res.err != nil || res.code != console.CodeSuccess {
+			t.Fatalf("cake server shutdown: code=%d err=%v errOut=%s", res.code, res.err, errOut.text())
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for cake server shutdown")
+	}
+	if err := a.Hub().Publish(context.Background(), "echo:events", realtime.Event{Name: "after.close"}); !errors.Is(err, realtime.ErrHubClosed) {
+		t.Fatalf("expected ErrHubClosed after shutdown, got %v", err)
+	}
+}
+
+func TestSecureCSRFCookieOnHTTPSBaseURLAndIdempotentClose(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "https-csrf.sqlite")
+	testutil.SetDefaultDSN(t, "sqlite:///"+dbPath)
+	t.Setenv("SECURITY_SALT", "test-salt-at-least-32-characters-long-for-hmac-99")
+	t.Setenv("APP_FULL_BASE_URL", "https://app.example.com")
+	t.Setenv("DEBUG", "false")
+	t.Cleanup(func() {
+		_ = routing.SetFullBaseURL("")
+	})
+
+	a := newTestApp(t)
+	if err := a.Bootstrap(context.Background()); err != nil {
+		t.Fatalf("Bootstrap: %v", err)
+	}
+	if err := a.InitRealtime(context.Background()); err != nil {
+		t.Fatalf("InitRealtime: %v", err)
+	}
+
+	srv := httptest.NewServer(cakehttp.NewServer(a, cakehttp.ServerConfig{}, slog.New(slog.DiscardHandler)))
+	defer srv.Close()
+
+	resp, _ := mustGet(t, srv.Client(), srv.URL+"/")
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self'") {
+		t.Fatalf("CSP missing form-action 'self': %q", csp)
+	}
+	var csrfCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if strings.HasPrefix(c.Name, "csrfToken") {
+			csrfCookie = c
+		}
+	}
+	if csrfCookie == nil || !csrfCookie.Secure {
+		t.Fatalf("expected Secure CSRF cookie when DEBUG=false and APP_FULL_BASE_URL=https://..., got %+v", csrfCookie)
+	}
+
+	// Close is idempotent and closes hub + DB cleanly.
+	if err := a.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if err := a.Hub().Publish(context.Background(), "t", realtime.Event{Name: "x"}); !errors.Is(err, realtime.ErrHubClosed) {
+		t.Fatalf("expected ErrHubClosed after Close(), got %v", err)
 	}
 }
 

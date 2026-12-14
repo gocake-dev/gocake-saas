@@ -41,9 +41,7 @@ jobs:
           go vet ./...
 
       - name: Verify vendored JS SHA-256 & plugin boundaries
-        run: |
-          sha256sum -c webroot/js/SHA256SUMS
-          ./scripts/check-boundaries.sh
+        run: ./scripts/check-boundaries.sh
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v7

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,5 +58,42 @@ func TestCakeCLICommands(t *testing.T) {
 	}
 	if !report.Migrations.DBReachable || len(report.Migrations.Applied) != 3 || len(report.Migrations.Pending) != 0 {
 		t.Fatalf("unexpected inspect migrations: %+v", report.Migrations)
+	}
+}
+
+func TestCakeCLISaltGuardBehavior(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+	datasource.Drop("default")
+	t.Setenv("DATABASE_URL", "sqlite:///"+filepath.Join(tmpDir, "inspect.sqlite"))
+	t.Setenv("DEBUG", "false")
+	t.Setenv("SECURITY_SALT", "")
+	t.Setenv("GOCAKE_DEV_PORT", "")
+	t.Cleanup(func() { datasource.Drop("default") })
+
+	// `cake inspect --json` must succeed without SECURITY_SALT and without creating tmp/security-salt.
+	out := consoletest.NewStubOutput()
+	errOut := consoletest.NewStubOutput()
+	cio := console.NewConsoleIo(out, errOut, nil)
+	code, err := run(context.Background(), []string{"cake", "inspect", "--json"}, cio)
+	if err != nil || code != console.CodeSuccess {
+		t.Fatalf("cake inspect --json failed: code=%d err=%v errOut=%s", code, err, errOut.Output())
+	}
+	var report command.InspectReport
+	if err := json.Unmarshal([]byte(out.Output()), &report); err != nil {
+		t.Fatalf("invalid inspect JSON: %v\n%s", err, out.Output())
+	}
+	if _, statErr := os.Stat(filepath.Join(tmpDir, "tmp", "security-salt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("inspect must not create tmp/security-salt (err=%v)", statErr)
+	}
+
+	// `cake server` in DEBUG=false without SECURITY_SALT must fail fast and never write tmp/security-salt.
+	datasource.Drop("default")
+	srvCode, srvErr := run(context.Background(), []string{"cake", "server"}, cio)
+	if srvErr == nil || srvCode == console.CodeSuccess {
+		t.Fatalf("expected cake server without SECURITY_SALT to fail, got code=%d err=%v", srvCode, srvErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(tmpDir, "tmp", "security-salt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failed cake server must not create tmp/security-salt (err=%v)", statErr)
 	}
 }

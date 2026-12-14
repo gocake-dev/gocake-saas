@@ -25,21 +25,35 @@ Multi-tenant SaaS starter template & extractable `core.Plugin` ecosystem built o
 
 - `cmd/cake/main.go`: Single-binary CLI & server entrypoint (`cake server`, `cake dev`, `cake inspect`, `cake routes`, `cake migrations`, `cake jobs`, `cake deploy`, `cake bake`)
 - `internal/app/`: Application shell (`application.go`), extractable plugin runner interfaces (`plugins.go`), view wiring (`view.go`), `HomeController`
-- `internal/testutil/`: 3-DB isolated test harness (`SQLite` always, `PostgreSQL` via `GOCAKE_TEST_POSTGRES_URL`, `MySQL/MariaDB` via `GOCAKE_TEST_MYSQL_URL`)
+- `testutil/`: 3-DB isolated test harness (`SQLite` always, `PostgreSQL` via `GOCAKE_TEST_POSTGRES_URL`, `MySQL/MariaDB` via `GOCAKE_TEST_MYSQL_URL`), importable by plugin tests without touching `internal/`
 - `plugins/<name>/`: Extractable vertical slice plugins (`auth`, `tenancy`, `billing`, `activity`, `admin`)
 - `templates/`: Embedded base HTML layouts (`layout/default.html`, `layout/error.html`), flash elements (`element/flash/*.html`), and `Home/` views
-- `webroot/`: Embedded CSS (`webroot/css/app.css`) and SHA-256 verified vendored HTMX (`webroot/js/htmx.min.js`, `webroot/js/SHA256SUMS`)
-- `scripts/check-boundaries.sh`: Enforces vendored JS checksums and zero cross-plugin Go imports
+- `webroot/`: Embedded CSS (`webroot/css/app.css`) and SHA-256 verified vendored HTMX (`webroot/js/htmx.min.js`, `webroot/js/SHA256SUMS`, `webroot/js/README.md`)
+- `scripts/check-boundaries.sh`: Enforces vendored JS checksums (failing on any unlisted `webroot/**/*.js`), zero direct/transitive/test cross-plugin Go imports, and forbids `plugins/*` non-test packages from importing `internal/...`
 
 ## Strict Plugin Isolation Rules
 
 Every plugin under `plugins/<name>/` is designed for independent extraction into its own Go module:
 
 1. **Fixed file set per plugin**: `plugin.go`, `ports.go`, `model.go`, `handlers.go`, `migrations.go`, `templates/` (plus `*_test.go`).
-2. **Zero cross-plugin Go imports**: `plugins/<A>` MUST NEVER import `plugins/<B>`. Enforced automatically by `./scripts/check-boundaries.sh` and CI.
+2. **Zero cross-plugin or internal Go imports**: `plugins/<A>` MUST NEVER import `plugins/<B>` (directly, transitively, or in tests), and non-test `plugins/<A>` packages MUST NEVER import `internal/...`. Enforced automatically by `./scripts/check-boundaries.sh` and CI.
 3. **Zero cross-plugin DB foreign keys**: store scalar IDs (`user_id`, `organization_id`, etc.) without SQL `FOREIGN KEY` constraints across plugin boundaries.
 4. **Adapt in `internal/app`**: cross-plugin orchestration and concrete dependencies are wired in `internal/app/` via `ports.go` interfaces and `core.Plugin` hooks (`MigrationsPlugin`, `TemplatesPlugin`, `ControllersPlugin`, `JobsPlugin`, `RealtimePlugin`, `routing.RoutesPlugin`, `cakehttp.MiddlewarePlugin`, `console.ConsolePlugin`, `event.EventsPlugin`).
-5. **Embed all plugin assets/templates**: use `//go:embed` and register via `TemplatesPlugin` (`Templates.AddPluginTemplates(name, embedFS)`) so the compiled binary never depends on disk paths.
+5. **Compile-time interface assertions**: every `Plugin` struct MUST declare compile-time interface assertions in `plugin.go` for every hook it implements (for example: `var _ app.MigrationsPlugin = (*Plugin)(nil)`, `var _ app.JobsPlugin = (*Plugin)(nil)`, `var _ app.RealtimePlugin = (*Plugin)(nil)`, `var _ routing.RoutesPlugin = (*Plugin)(nil)`).
+6. **Embed all plugin assets/templates**: use `//go:embed` and register via `TemplatesPlugin` (`Templates.AddPluginTemplates(name, embedFS)`) so the compiled binary never depends on disk paths.
+
+## Migration Version Ranges & Type-Name Prefixes
+
+All migrations register into the single unified `migrations.Source` in `internal/app`. Each component owns a non-overlapping version block and struct-name prefix so migration IDs and GoCake schema log names never collide:
+
+| Component | Version Range | Migration Struct Prefix |
+| --- | --- | --- |
+| Framework core (`jobs`, `realtime`) | `jobs`: `20260101000000`–`20260102000000`, `realtime`: `20260103000000` | `CreateJobsTable`, `CreateCronLocksTable`, `CreateRealtimeEventsTable` |
+| `plugins/auth` | `20260201000000`–`20260209999999` | `Auth...` |
+| `plugins/tenancy` | `20260210000000`–`20260219999999` | `Tenancy...` |
+| `plugins/billing` | `20260220000000`–`20260229999999` | `Billing...` |
+| `plugins/activity` | `20260230000000`–`20260239999999` | `Activity...` |
+| `plugins/admin` | `20260240000000`–`20260249999999` | `Admin...` |
 
 ## Security & Frontend Invariants
 
