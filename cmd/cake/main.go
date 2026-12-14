@@ -22,7 +22,7 @@ func run(ctx context.Context, argv []string, io *console.ConsoleIo) (int, error)
 		app.WithLogger(slog.New(slog.NewTextHandler(os.Stderr, nil))),
 	}
 	if allowsMissingSalt(argv) {
-		opts = append(opts, app.WithOptionalSecuritySalt())
+		opts = append(opts, app.WithOptionalSecuritySalt(), app.WithAllowDevBillingInProd())
 	}
 	a, err := app.New(opts...)
 	if err != nil {

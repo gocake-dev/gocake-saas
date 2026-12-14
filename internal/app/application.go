@@ -32,6 +32,7 @@ import (
 
 	"github.com/gocake-dev/gocake-saas/plugins/activity"
 	"github.com/gocake-dev/gocake-saas/plugins/auth"
+	"github.com/gocake-dev/gocake-saas/plugins/billing"
 	"github.com/gocake-dev/gocake-saas/plugins/tenancy"
 	"github.com/gocake-dev/gocake-saas/templates"
 	"github.com/gocake-dev/gocake-saas/webroot"
@@ -167,6 +168,30 @@ func WithActivityConfig(cfg activity.Config) Option {
 	}
 }
 
+// WithBillingConfig overrides the default configuration passed to plugins/billing.
+func WithBillingConfig(cfg billing.Config) Option {
+	return func(a *Application) {
+		cp := cfg
+		a.billingConfig = &cp
+	}
+}
+
+// WithAllowDevBillingInProd permits booting with DevBillingProvider when
+// DEBUG=false (for tests and non-serving CLI inspection/migration commands).
+func WithAllowDevBillingInProd() Option {
+	return func(a *Application) {
+		a.allowDevBillingInProd = true
+	}
+}
+
+// WithRawBodyPaths registers exact request paths that bypass BodyParserMiddleware
+// so raw request bytes remain intact for cryptographic webhook signature verification.
+func WithRawBodyPaths(paths ...string) Option {
+	return func(a *Application) {
+		a.AddRawBodyPaths(paths...)
+	}
+}
+
 // Application is the GoCake SaaS HTTP & console application shell.
 type Application struct {
 	*cakehttp.BaseApplication
@@ -182,18 +207,21 @@ type Application struct {
 	mailerTransport  mailer.Transport
 	customMailer     bool
 
-	securitySalt     string
-	customSalt       bool
-	allowMissingSalt bool
-	fullBaseURL      string
-	configuredDB     bool
-	sessionHandler   cakehttp.SessionHandler
-	authConfig       *auth.Config
-	authPlugin       *auth.Plugin
-	tenancyConfig    *tenancy.Config
-	tenancyPlugin    *tenancy.Plugin
-	activityConfig   *activity.Config
-	activityPlugin   *activity.Plugin
+	securitySalt          string
+	customSalt            bool
+	allowMissingSalt      bool
+	fullBaseURL           string
+	configuredDB          bool
+	sessionHandler        cakehttp.SessionHandler
+	authConfig            *auth.Config
+	authPlugin            *auth.Plugin
+	tenancyConfig         *tenancy.Config
+	tenancyPlugin         *tenancy.Plugin
+	activityConfig        *activity.Config
+	activityPlugin        *activity.Plugin
+	billingConfig         *billing.Config
+	billingPlugin         *billing.Plugin
+	allowDevBillingInProd bool
 
 	jobRegistry  *jobs.Registry
 	jobConn      *database.Connection
@@ -206,6 +234,7 @@ type Application struct {
 	dbPollOpts []realtime.DBPollOption
 
 	csrfExemptPaths map[string]bool
+	rawBodyPaths    map[string]bool
 	trustedOrigins  []string
 	crossOriginMW   *cakehttp.CrossOriginProtectionMiddleware
 
@@ -244,6 +273,7 @@ var (
 	_ cakehttp.MiddlewarePlugin = (*tenancy.Plugin)(nil)
 	_ tenancy.UserDirectory     = (*auth.Plugin)(nil)
 
+<<<<<<< HEAD
 	_ core.Plugin          = (*activity.Plugin)(nil)
 	_ MigrationsPlugin     = (*activity.Plugin)(nil)
 	_ TemplatesPlugin      = (*activity.Plugin)(nil)
@@ -252,6 +282,14 @@ var (
 	_ RealtimePlugin       = (*activity.Plugin)(nil)
 	_ routing.RoutesPlugin = (*activity.Plugin)(nil)
 	_ activity.Audit       = (*activity.Plugin)(nil)
+=======
+	_ core.Plugin          = (*billing.Plugin)(nil)
+	_ MigrationsPlugin     = (*billing.Plugin)(nil)
+	_ TemplatesPlugin      = (*billing.Plugin)(nil)
+	_ ControllersPlugin    = (*billing.Plugin)(nil)
+	_ JobsPlugin           = (*billing.Plugin)(nil)
+	_ routing.RoutesPlugin = (*billing.Plugin)(nil)
+>>>>>>> a038372 (feat(billing): add plans, pure-Go Stripe provider, webhooks, and DevBillingProvider)
 )
 
 // New constructs an Application with embedded assets, embedded templates,
@@ -279,6 +317,7 @@ func New(opts ...Option) (*Application, error) {
 		transportFactory: mailer.NewTransportFactoryStore(),
 		jobRegistry:      jobs.NewRegistry(),
 		csrfExemptPaths:  map[string]bool{},
+		rawBodyPaths:     map[string]bool{},
 		wiredBootstrap:   map[string]bool{},
 		wiredEvents:      map[string]bool{},
 		wiredMigrations:  map[string]bool{},
@@ -323,9 +362,12 @@ func New(opts ...Option) (*Application, error) {
 	if err := app.mountDefaultActivityPlugin(); err != nil {
 		return nil, err
 	}
+	if err := app.mountDefaultBillingPlugin(); err != nil {
+		return nil, err
+	}
 
 	for _, p := range app.pendingPlugins {
-		if p.Name() == auth.PluginName || p.Name() == tenancy.PluginName || p.Name() == activity.PluginName {
+		if p.Name() == auth.PluginName || p.Name() == tenancy.PluginName || p.Name() == activity.PluginName || p.Name() == billing.PluginName {
 			continue
 		}
 		if err := app.AddPlugin(p); err != nil {
@@ -529,6 +571,140 @@ func (a *Application) mountDefaultActivityPlugin() error {
 	return nil
 }
 
+func (a *Application) mountDefaultBillingPlugin() error {
+	for _, p := range a.pendingPlugins {
+		if p.Name() == billing.PluginName {
+			if bp, ok := p.(*billing.Plugin); ok {
+				a.billingPlugin = bp
+				a.AddCSRFExemptPaths(bp.WebhookPath())
+				a.AddRawBodyPaths(bp.WebhookPath())
+				if err := a.ensureBillingConfigured(); err != nil {
+					return err
+				}
+				if a.tenancyPlugin != nil && (a.tenancyConfig == nil || a.tenancyConfig.SeatLimit == nil) {
+					a.tenancyPlugin.SetSeatLimit(bp.SeatLimit)
+				}
+			}
+			if err := a.AddPlugin(p); err != nil {
+				return fmt.Errorf("plugin %s: %w", p.Name(), err)
+			}
+			return nil
+		}
+	}
+
+	var cfg billing.Config
+	if a.billingConfig != nil {
+		cfg = *a.billingConfig
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = a.logger
+	}
+	if cfg.CurrentUserID == nil {
+		cfg.CurrentUserID = auth.CurrentUserID
+	}
+	if cfg.CurrentUserIDFromRequest == nil {
+		cfg.CurrentUserIDFromRequest = auth.CurrentUserIDFromRequest
+	}
+	if cfg.Tenant == nil {
+		cfg.Tenant = func(ctx context.Context) (wsID, slug, role string, ok bool) {
+			ws, mem, found := tenancy.CurrentWorkspace(ctx)
+			if !found || ws == nil {
+				return "", "", "", false
+			}
+			if mem != nil {
+				role = mem.Role
+			}
+			return ws.ID, ws.Slug, role, true
+		}
+	}
+	if cfg.TenantFromRequest == nil {
+		cfg.TenantFromRequest = func(req *cakehttp.ServerRequest) (wsID, slug, role string, ok bool) {
+			ws, mem, found := tenancy.CurrentFromRequest(req)
+			if !found || ws == nil {
+				return "", "", "", false
+			}
+			if mem != nil {
+				role = mem.Role
+			}
+			return ws.ID, ws.Slug, role, true
+		}
+	}
+	if cfg.SeatUsage == nil && a.tenancyPlugin != nil {
+		tp := a.tenancyPlugin
+		cfg.SeatUsage = func(ctx context.Context, wsID string) (int, error) {
+			mems, err := tp.Store().ListMemberships(ctx, wsID)
+			if err != nil {
+				return 0, err
+			}
+			invites, err := tp.Store().ListPendingInvites(ctx, wsID)
+			if err != nil {
+				return 0, err
+			}
+			return len(mems) + len(invites), nil
+		}
+	}
+	if cfg.JobQueue == nil && cfg.JobQueueFunc == nil {
+		cfg.JobQueueFunc = a.JobQueue
+	}
+	customAudit := cfg.Audit
+	cfg.Audit = func(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
+		var firstErr error
+		if err := a.recordTenancyAudit(ctx, wsID, actorID, verb, object, meta); err != nil {
+			firstErr = err
+		}
+		if customAudit != nil {
+			if err := customAudit(ctx, wsID, actorID, verb, object, meta); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	}
+	if cfg.Provider == nil {
+		if strings.TrimSpace(cfg.StripeSecretKey) == "" {
+			cfg.StripeSecretKey = strings.TrimSpace(os.Getenv("STRIPE_SECRET_KEY"))
+		}
+		if strings.TrimSpace(cfg.StripeWebhookSecret) == "" {
+			cfg.StripeWebhookSecret = strings.TrimSpace(os.Getenv("STRIPE_WEBHOOK_SECRET"))
+		}
+		if strings.TrimSpace(cfg.StripeAPIBaseURL) == "" {
+			cfg.StripeAPIBaseURL = strings.TrimSpace(os.Getenv("STRIPE_API_BASE_URL"))
+		}
+		if strings.TrimSpace(cfg.DevWebhookSecret) == "" {
+			cfg.DevWebhookSecret = strings.TrimSpace(os.Getenv("BILLING_DEV_WEBHOOK_SECRET"))
+		}
+		pricePro := strings.TrimSpace(os.Getenv("STRIPE_PRICE_PRO"))
+		priceTeam := strings.TrimSpace(os.Getenv("STRIPE_PRICE_TEAM"))
+		if pricePro != "" || priceTeam != "" {
+			merged := make(map[string]string, len(cfg.StripePriceIDs)+2)
+			for k, v := range cfg.StripePriceIDs {
+				merged[k] = v
+			}
+			if pricePro != "" && merged[billing.PlanPro] == "" {
+				merged[billing.PlanPro] = pricePro
+			}
+			if priceTeam != "" && merged[billing.PlanTeam] == "" {
+				merged[billing.PlanTeam] = priceTeam
+			}
+			cfg.StripePriceIDs = merged
+		}
+	}
+
+	billingPlug := billing.New(cfg)
+	a.billingPlugin = billingPlug
+	if err := a.ensureBillingConfigured(); err != nil {
+		return err
+	}
+	a.AddCSRFExemptPaths(billingPlug.WebhookPath())
+	a.AddRawBodyPaths(billingPlug.WebhookPath())
+	if err := a.AddPlugin(billingPlug); err != nil {
+		return fmt.Errorf("plugin %s: %w", billingPlug.Name(), err)
+	}
+	if a.tenancyPlugin != nil && (a.tenancyConfig == nil || a.tenancyConfig.SeatLimit == nil) {
+		a.tenancyPlugin.SetSeatLimit(billingPlug.SeatLimit)
+	}
+	return nil
+}
+
 // Auth returns the mounted authentication plugin instance, or nil if replaced
 // by a non-*auth.Plugin plugin under the Auth name.
 func (a *Application) Auth() *auth.Plugin {
@@ -545,6 +721,12 @@ func (a *Application) Tenancy() *tenancy.Plugin {
 // non-*activity.Plugin plugin under the Activity name.
 func (a *Application) Activity() *activity.Plugin {
 	return a.activityPlugin
+}
+
+// Billing returns the mounted billing plugin instance, or nil if replaced by a
+// non-*billing.Plugin plugin under the Billing name.
+func (a *Application) Billing() *billing.Plugin {
+	return a.billingPlugin
 }
 
 func (a *Application) recordTenancyAudit(ctx context.Context, wsID, actorID, verb, object string, meta map[string]any) error {
@@ -656,6 +838,26 @@ func (a *Application) AddCSRFExemptPaths(paths ...string) {
 			a.csrfExemptPaths[p] = true
 		}
 	}
+}
+
+// AddRawBodyPaths registers exact paths that bypass BodyParserMiddleware so raw
+// request bytes remain intact for webhook HMAC verification.
+func (a *Application) AddRawBodyPaths(paths ...string) {
+	for _, p := range paths {
+		if p != "" && strings.HasPrefix(p, "/") {
+			a.rawBodyPaths[p] = true
+		}
+	}
+}
+
+func (a *Application) ensureBillingConfigured() error {
+	if a.billingPlugin == nil {
+		return nil
+	}
+	if a.allowDevBillingInProd {
+		return a.billingPlugin.ValidateProviderConfig()
+	}
+	return a.billingPlugin.ValidateProductionConfig(a.debug)
 }
 
 // SetSessionHandler configures the HTTP session store used by ServerConfig.
@@ -1084,6 +1286,14 @@ func (a *Application) Middleware(queue *cakehttp.MiddlewareQueue) *cakehttp.Midd
 		SkipCheck: a.shouldSkipCSRF,
 	}))
 
+	bodyParser := cakehttp.NewBodyParserMiddleware(cakehttp.BodyParserConfig{})
+	bodyParserMW := cakehttp.MiddlewareFunc(func(req *cakehttp.ServerRequest, next cakehttp.Handler) (*cakehttp.Response, error) {
+		if req != nil && a.rawBodyPaths[req.Path()] {
+			return next.Handle(req)
+		}
+		return bodyParser.Process(req, next)
+	})
+
 	middlewares := []cakehttp.Middleware{
 		cakehttp.NewHealthMiddleware(cakehttp.HealthConfig{
 			Checks: map[string]cakehttp.HealthCheck{
@@ -1103,7 +1313,7 @@ func (a *Application) Middleware(queue *cakehttp.MiddlewareQueue) *cakehttp.Midd
 			Logger:    a.logger,
 		}),
 		routing.NewAssetMiddleware(webroot.FS, routing.AssetOptions{}),
-		cakehttp.NewBodyParserMiddleware(cakehttp.BodyParserConfig{}),
+		bodyParserMW,
 	}
 	if crossOriginMW != nil {
 		middlewares = append(middlewares, crossOriginMW)
@@ -1200,6 +1410,10 @@ func (c *serverCommand) Execute(ctx context.Context, args *console.Arguments, io
 		return console.CodeError, nil
 	}
 	if err := c.app.ensureSecuritySaltConfigured(); err != nil {
+		io.Error(err.Error())
+		return console.CodeError, err
+	}
+	if err := c.app.ensureBillingConfigured(); err != nil {
 		io.Error(err.Error())
 		return console.CodeError, err
 	}

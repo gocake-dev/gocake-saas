@@ -1,0 +1,74 @@
+{{assign "title" "Workspace Billing"}}
+<section class="hero">
+  <div class="actions">
+    <span class="badge badge-accent">{{ .membershipRole }}</span>
+    <span class="badge">{{ .providerName }}</span>
+    {{ if or (eq .subscriptionStatus "active") (eq .subscriptionStatus "trialing") }}
+      <span class="badge badge-success">{{ .subscriptionStatus }}</span>
+    {{ else if eq .subscriptionStatus "past_due" }}
+      <span class="badge badge-warning">{{ .subscriptionStatus }}</span>
+    {{ else }}
+      <span class="badge badge-danger">{{ .subscriptionStatus }}</span>
+    {{ end }}
+  </div>
+  <h1>Billing &amp; Plans</h1>
+  <p>
+    Current plan: <strong>{{ .currentPlanName }}</strong>
+    &middot; Seats: <strong>{{ .seatsUsed }} / {{ .seatLimit }}</strong>
+    {{ if .periodEndLabel }}&middot; Current period ends {{ .periodEndLabel }}{{ end }}
+  </p>
+  {{ if eq .checkoutState "success" }}
+    <div class="flash flash-success" role="status">Checkout completed. Subscription state updates automatically once confirmed.</div>
+  {{ else if eq .checkoutState "cancel" }}
+    <div class="flash flash-info" role="status">Checkout was canceled. No changes were made to your plan.</div>
+  {{ end }}
+  <div class="actions">
+    {{ if and .canManage .hasPortal }}
+      <form method="post" action="/w/{{ .workspaceSlug }}/billing/portal" accept-charset="utf-8" class="nav-logout-form">
+        <input type="hidden" name="_csrfToken" value="{{ .csrfToken }}">
+        <button class="btn btn-primary" type="submit">Manage billing portal</button>
+      </form>
+    {{ end }}
+    <a class="btn" href="/w/{{ .workspaceSlug }}/members">Members &amp; seats</a>
+    <a class="btn" href="/w/{{ .workspaceSlug }}">Back to workspace</a>
+  </div>
+</section>
+
+{{ if not .canManage }}
+  <div class="flash flash-info">Only workspace owners can change plans or open the billing portal.</div>
+{{ end }}
+
+<section class="grid" aria-label="Subscription plans">
+  {{ $wsSlug := .workspaceSlug }}
+  {{ $currentPlan := .currentPlan }}
+  {{ $canManage := .canManage }}
+  {{ $csrf := .csrfToken }}
+  {{ $isDev := .isDevProvider }}
+  {{ range .plans }}
+    <article class="card">
+      <div class="actions">
+        <h2>{{ .Name }}</h2>
+        {{ if eq .Code $currentPlan }}
+          <span class="badge badge-success">Current plan</span>
+        {{ end }}
+      </div>
+      <p><strong>{{ .MonthlyPrice }}</strong> &middot; Up to <strong>{{ .SeatLimit }} seats</strong></p>
+      <p>{{ .Description }}</p>
+      {{ if $canManage }}
+        <div class="actions">
+          {{ if eq .Code $currentPlan }}
+            <span class="badge badge-accent">Active</span>
+          {{ else }}
+            <form method="post" action="/w/{{ $wsSlug }}/billing/checkout" accept-charset="utf-8">
+              <input type="hidden" name="_csrfToken" value="{{ $csrf }}">
+              <input type="hidden" name="plan" value="{{ .Code }}">
+              <button class="btn btn-primary" type="submit">
+                {{ if $isDev }}Switch to {{ .Name }}{{ else }}Select {{ .Name }}{{ end }}
+              </button>
+            </form>
+          {{ end }}
+        </div>
+      {{ end }}
+    </article>
+  {{ end }}
+</section>
