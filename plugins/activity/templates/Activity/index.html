@@ -1,0 +1,123 @@
+{{assign "title" "Workspace Activity"}}
+<section class="hero">
+  <div class="actions">
+    <span class="badge badge-accent">{{ .workspaceRole }}</span>
+    <span id="activity-stream-status" class="badge">Connecting...</span>
+  </div>
+  <h1>Activity log</h1>
+  <p>Real-time workspace audit feed for <code>/w/{{ .workspaceSlug }}</code>.</p>
+  <div class="actions">
+    <a class="btn" href="{{ .workspaceURL }}">Back to workspace</a>
+    <a class="btn" href="{{ .membersURL }}">Members &amp; Invites</a>
+    <button
+      type="button"
+      class="btn"
+      hx-get="/w/{{ .workspaceSlug }}/activity"
+      hx-target="#activity-table-wrap"
+      hx-select="#activity-table-wrap"
+      hx-swap="outerHTML"
+    >Refresh</button>
+  </div>
+</section>
+
+<section id="activity-feed" class="card" data-stream-url="{{ .streamURL }}" aria-label="Workspace audit log">
+  <h2>Recent events</h2>
+  <div id="activity-table-wrap" class="table-responsive">
+    <table>
+      <thead>
+        <tr>
+          <th>Time</th>
+          <th>Event</th>
+          <th>Actor</th>
+          <th>Object</th>
+          <th>Details</th>
+        </tr>
+      </thead>
+      <tbody id="activity-events-body">
+        {{ if .events }}
+          {{ range .events }}
+            <tr data-event-id="{{ .ID }}">
+              <td>{{ .CreatedLabel }}</td>
+              <td><span class="badge">{{ .Verb }}</span></td>
+              <td>{{ .ActorID }}</td>
+              <td>{{ .Object }}</td>
+              <td>{{ .MetaSummary }}</td>
+            </tr>
+          {{ end }}
+        {{ else }}
+          <tr id="activity-empty-row">
+            <td colspan="5">No workspace activity recorded yet.</td>
+          </tr>
+        {{ end }}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<script{{ if .cspNonce }} nonce="{{ .cspNonce }}"{{ end }}>
+(function () {
+  var container = document.getElementById("activity-feed");
+  var status = document.getElementById("activity-stream-status");
+  if (!container || typeof EventSource === "undefined") {
+    return;
+  }
+  var url = container.getAttribute("data-stream-url");
+  if (!url) {
+    return;
+  }
+  var es = new EventSource(url);
+  es.onopen = function () {
+    if (status) {
+      status.textContent = "Live";
+    }
+  };
+  es.onerror = function () {
+    if (status) {
+      status.textContent = "Reconnecting";
+    }
+  };
+  es.addEventListener("activity", function (evt) {
+    var payload;
+    try {
+      payload = JSON.parse(evt.data);
+    } catch (_err) {
+      return;
+    }
+    var tbody = document.getElementById("activity-events-body");
+    if (!tbody) {
+      return;
+    }
+    var emptyRow = document.getElementById("activity-empty-row");
+    if (emptyRow) {
+      emptyRow.remove();
+    }
+    var eventID = payload && payload.id ? String(payload.id).replace(/[^0-9]/g, "") : "";
+    if (eventID && tbody.querySelector('[data-event-id="' + eventID + '"]')) {
+      return;
+    }
+    var tr = document.createElement("tr");
+    if (eventID) {
+      tr.setAttribute("data-event-id", eventID);
+    }
+    var tdTime = document.createElement("td");
+    tdTime.textContent = (payload && payload.created_at) || "";
+    var tdVerb = document.createElement("td");
+    var badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = (payload && payload.verb) || "";
+    tdVerb.appendChild(badge);
+    var tdActor = document.createElement("td");
+    tdActor.textContent = (payload && payload.actor_id) || "system";
+    var tdObject = document.createElement("td");
+    tdObject.textContent = (payload && payload.object) || "";
+    var tdMeta = document.createElement("td");
+    tdMeta.textContent = (payload && payload.meta_summary) || "";
+    tr.appendChild(tdTime);
+    tr.appendChild(tdVerb);
+    tr.appendChild(tdActor);
+    tr.appendChild(tdObject);
+    tr.appendChild(tdMeta);
+    tbody.insertBefore(tr, tbody.firstChild);
+  });
+})();
+</script>
