@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"includeIndicatorStyles": false}'>
+  <title>{{fetch "title" "GoCake SaaS"}}</title>
+  <link rel="stylesheet" href="/css/app.css">
+  <script src="/js/htmx.min.js" nonce="{{ .cspNonce }}" defer></script>
+</head>
+<body hx-headers='{"X-CSRF-Token": "{{ .csrfToken }}"}'>
+  <header class="site-header">
+    <div class="container">
+      <nav class="nav" aria-label="Main">
+        <a class="nav-brand" href="/">
+          <span>GoCake SaaS</span>
+          <span class="badge badge-accent">Starter</span>
+        </a>
+        <ul class="nav-links">
+          <li><a class="nav-link" href="/">Home</a></li>
+          <li><a class="nav-link" href="/healthz">Health</a></li>
+          <li><a class="nav-link" href="/readyz">Readiness</a></li>
+          <li>
+            <details class="dropdown">
+              <summary>Platform</summary>
+              <div class="dropdown-menu">
+                <a class="dropdown-item" href="/">Dashboard Shell</a>
+                <a class="dropdown-item" href="/healthz">Liveness (/healthz)</a>
+                <a class="dropdown-item" href="/readyz">Readiness (/readyz)</a>
+              </div>
+            </details>
+          </li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="main-content">
+    <div class="container">
+      {{(flash).Render "flash"}}
+      {{ .content }}
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <span>Built on GoCake v0.3.0 &middot; Server-rendered HTML + HTMX &middot; Zero Node/npm</span>
+    </div>
+  </footer>
+</body>
+</html>

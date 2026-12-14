@@ -1,0 +1,29 @@
+{{assign "title" "GoCake SaaS Starter"}}
+<section class="hero">
+  <span class="badge badge-success">Foundation Ready</span>
+  <h1>Welcome to {{.appName}}</h1>
+  <p>Multi-tenant SaaS starter template built on GoCake v0.3.0 with server-rendered HTML, vendored HTMX, strict CSP nonces, layered CSRF &amp; cross-origin protection, background jobs, and extractable plugins.</p>
+  <div class="actions">
+    <a class="btn btn-primary" href="/readyz">Check Readiness</a>
+    <a class="btn" href="/healthz">Liveness Probe</a>
+  </div>
+</section>
+
+<section class="grid" aria-label="Platform capabilities">
+  <article class="card">
+    <h2>Extractable Plugins</h2>
+    <p>Auth, multi-tenancy, billing, activity logs, and admin modules isolate behind clean Go interfaces with zero cross-plugin imports.</p>
+  </article>
+  <article class="card">
+    <h2>Strict Browser Defenses</h2>
+    <p>Per-request cryptographic CSP nonces, double-submit CSRF tokens with <code>X-CSRF-Token</code> HTMX headers, and cross-origin checks.</p>
+  </article>
+  <article class="card">
+    <h2>Zero-Node Single Binary</h2>
+    <p>Embedded templates, embedded CSS, and SHA-256 verified HTMX ship inside one self-contained Go binary with native HTML controls.</p>
+  </article>
+  <article class="card">
+    <h2>3-DB Portable</h2>
+    <p>Tested continuously across SQLite, PostgreSQL, and MySQL/MariaDB with background jobs, cron lease locks, mailer, and realtime SSE.</p>
+  </article>
+</section>

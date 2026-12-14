@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GoCake Framework Documentation
+    url: https://gocake-dev.github.io/gocake/
+    about: Consult GoCake v0.3.0 documentation and AGENTS.md before opening an issue.

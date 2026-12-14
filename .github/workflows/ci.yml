@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Format, Vet, Lint, Vulncheck & Boundaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "^1.27.0"
+          check-latest: true
+          cache: true
+
+      - name: Check gofmt
+        run: |
+          unformatted="$(git ls-files '*.go' | xargs gofmt -l)"
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Go build & vet
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Verify vendored JS SHA-256 & plugin boundaries
+        run: |
+          sha256sum -c webroot/js/SHA256SUMS
+          ./scripts/check-boundaries.sh
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.16.0
+          skip-cache: true
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  test:
+    name: Multi-DB Tests (-race)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: gocake
+          POSTGRES_PASSWORD: gocake
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U gocake -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      mysql:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: gocake
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+
+    env:
+      GOCAKE_TEST_POSTGRES_URL: postgres://gocake:gocake@127.0.0.1:5432
+      GOCAKE_TEST_MYSQL_URL: mysql://root:gocake@127.0.0.1:3306
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "^1.27.0"
+          check-latest: true
+          cache: true
+
+      - name: Run tests across SQLite, PostgreSQL, and MariaDB
+        run: go test -race -count=1 -timeout 20m ./...
+
+  inspect:
+    name: CLI Topology Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "^1.27.0"
+          check-latest: true
+          cache: true
+
+      - name: Verify cake inspect --json outputs valid JSON
+        run: |
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          DATABASE_URL="sqlite:///$tmp_dir/inspect.sqlite" go run ./cmd/cake inspect --json | python3 -m json.tool > /dev/null

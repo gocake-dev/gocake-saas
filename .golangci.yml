@@ -1,0 +1,37 @@
+# Linter configuration. Fix findings rather than disabling linters globally.
+# Any targeted suppression requires `//nolint:<linter> // <reason>`.
+version: "2"
+run:
+  timeout: 15m
+  tests: true
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - contextcheck
+    - errorlint
+    - gosec
+    - misspell
+    - noctx
+    - nolintlint
+    - rowserrcheck
+    - sqlclosecheck
+    - unconvert
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    gosec:
+      excludes:
+        - G104 # unchecked errors: errcheck reports these
+        - G304 # file path from a variable
+  exclusions:
+    paths:
+      - scripts
+      - .cache
+    rules:
+      - path: _test\.go
+        linters: [gosec, noctx, bodyclose, contextcheck]
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
