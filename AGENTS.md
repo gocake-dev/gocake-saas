@@ -49,7 +49,7 @@ All migrations register into the single unified `migrations.Source` in `internal
 
 | Component | Version Range | Migration Struct Prefix |
 | --- | --- | --- |
-| Framework core (`jobs`, `realtime`) | `jobs`: `20260101000000`–`20260102000000`, `realtime`: `20260103000000` | `CreateJobsTable`, `CreateCronLocksTable`, `CreateRealtimeEventsTable` |
+| Framework core (`jobs`, `realtime`) | `jobs`: `20260101000000`, `20260102000100`, `realtime`: `20260103000000` | `CreateJobsTable`, `CreateCronLocksTable`, `CreateRealtimeEventsTable` |
 | `plugins/auth` | `20260201000000`–`20260209999999` | `Auth...` |
 | `plugins/tenancy` | `20260210000000`–`20260219999999` | `Tenancy...` |
 | `plugins/billing` | `20260220000000`–`20260229999999` | `Billing...` |

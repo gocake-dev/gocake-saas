@@ -1151,9 +1151,9 @@ func (a *Application) connectBaseRoutes() {
 
 func (a *Application) registerFrameworkMigrations() {
 	jobs.RegisterMigrations(a.migrations)
-	// realtime.MigrationVersion and jobs.CronLocksMigrationVersion both use
-	// 20260102000000 upstream, so register CreateRealtimeEventsTable under
-	// 20260103000000 on the unified application migration source.
+	// Preserve 20260103000000 for CreateRealtimeEventsTable so databases
+	// originally migrated on GoCake v0.3.0 upgrade cleanly without duplicate
+	// table errors or migration history drift on v0.4.0+.
 	a.migrations.Add(realtimeEventsMigrationID, &realtime.CreateRealtimeEventsTable{})
 }
 
