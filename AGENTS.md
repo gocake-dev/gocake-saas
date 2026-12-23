@@ -1,16 +1,17 @@
 # gocake-saas
 
-Multi-tenant SaaS starter template & extractable `core.Plugin` ecosystem built on [`github.com/gocake-dev/gocake`](https://github.com/gocake-dev/gocake) (`v0.3.0`) with server-rendered HTML templates + vendored HTMX (zero Node/npm build pipeline, single static Go binary).
+Multi-tenant SaaS starter template & extractable `core.Plugin` ecosystem built on [`github.com/gocake-dev/gocake`](https://github.com/gocake-dev/gocake) (`v0.5.0`) with server-rendered HTML templates + vendored HTMX (zero Node/npm build pipeline, single static Go binary).
 
 ## Topology-First Agent Workflow
 
-1. **Discover topology first (1 command, not 20 greps)**:
+1. **Discover topology and framework APIs offline first (1 command, not 20 greps)**:
    ```bash
-   go run ./cmd/cake inspect --json
+   go run ./cmd/cake inspect --resource <Resource> --json
+   go run ./cmd/cake capabilities show scaffold   # or orm, auth, migrations, client, jobs, errors
    go run ./cmd/cake inspect --summary
    go run ./cmd/cake routes
    ```
-2. **Consult GoCake v0.3.0 documentation by topic slice (skip `llms-full.txt`)**:
+2. **Consult GoCake v0.5.0 documentation by topic slice (skip `llms-full.txt`)**:
    - Skill: `https://gocake-dev.github.io/gocake/SKILL.md`
    - Index: `https://gocake-dev.github.io/gocake/llms.txt`
    - Topic slices:
@@ -29,7 +30,7 @@ Multi-tenant SaaS starter template & extractable `core.Plugin` ecosystem built o
 - `plugins/<name>/`: Extractable vertical slice plugins (`auth`, `tenancy`, `billing`, `activity`, `admin`)
 - `templates/`: Embedded base HTML layouts (`layout/default.html`, `layout/error.html`), flash elements (`element/flash/*.html`), and `Home/` views
 - `webroot/`: Embedded CSS (`webroot/css/app.css`) and SHA-256 verified vendored HTMX (`webroot/js/htmx.min.js`, `webroot/js/SHA256SUMS`, `webroot/js/README.md`)
-- `scripts/check-boundaries.sh`: Enforces vendored JS checksums (failing on any unlisted `webroot/**/*.js`), zero direct/transitive/test cross-plugin Go imports, forbids `plugins/*` non-test packages from importing `internal/...`, and verifies every non-admin `*scaffold.Scaffold[E]` controller sets `hasScopeQuery` and `hasAuthorize`
+- `scripts/check-boundaries.sh`: Enforces vendored JS checksums (failing on any unlisted `webroot/**/*.js`), zero direct/transitive/test cross-plugin Go imports, forbids `plugins/*` non-test packages from importing `internal/...`, forbids `allowPublicWrites` on every scaffold (including admin), requires `hasScopeQuery`, `hasAuthorize`, `hasBeforeMarshal` (when writable), and `hasAssociationOptions` (for writable associations) on non-admin `*scaffold.Scaffold[E]` controllers
 - `Dockerfile`, `.dockerignore`, `.env.example`, `fly.toml`: Distroless container build (`gcr.io/distroless/static-debian12:nonroot`, entrypoint `/app/cake`), environment contract, and Fly.io multi-process configuration (`web` + `worker` + `REALTIME_BROKER=dbpoll`)
 
 ## Strict Plugin Isolation Rules

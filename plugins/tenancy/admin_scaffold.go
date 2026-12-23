@@ -76,6 +76,7 @@ func (c *AdminWorkspacesController) enforceAuthorize(ctx context.Context, ctrl c
 // and fail-closed authorization.
 func (p *Plugin) NewAdminWorkspacesController(authorize func(ctx context.Context) error) controller.Controller {
 	s := scaffold.New(p.Workspaces())
+	s.Writes = scaffold.AllowEdit
 	s.IndexFields = []string{"id", "name", "slug", "created_at"}
 	s.ViewFields = []string{"id", "name", "slug", "created_at", "updated_at"}
 	s.FormFields = []string{"name", "slug"}
