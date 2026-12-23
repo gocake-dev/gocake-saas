@@ -1,8 +1,8 @@
 # gocake-saas
 
-Production multi-tenant SaaS starter template and extractable `core.Plugin` reference repository built on [`github.com/gocake-dev/gocake`](https://github.com/gocake-dev/gocake) (`v0.3.0`).
+Production multi-tenant SaaS starter template and extractable `core.Plugin` reference repository built on [`github.com/gocake-dev/gocake`](https://github.com/gocake-dev/gocake) (`v0.5.1`).
 
-- **Zero `replace` directives**: consumes published `gocake v0.3.0` directly from Go module proxy.
+- **Zero `replace` directives**: consumes published `gocake v0.5.1` directly from Go module proxy.
 - **Zero Node.js / npm build step**: server-rendered HTML templates + CSS + SHA-256 verified vendored HTMX (`webroot/js/htmx.min.js`) embedded into a single static Go binary via `//go:embed`.
 - **3-database portable**: tested across SQLite, PostgreSQL, and MySQL/MariaDB with `-race`.
 - **Extractable vertical-slice plugins**: 5 isolated plugins under `plugins/` with zero cross-plugin imports and zero `internal/` imports, enforced in CI by `./scripts/check-boundaries.sh`.
