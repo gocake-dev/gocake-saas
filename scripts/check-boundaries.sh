@@ -68,16 +68,38 @@ for ctrl in report.get("controllers") or []:
     sc = ctrl.get("scaffold")
     if not sc:
         continue
+    name = ctrl.get("name")
+    if sc.get("allowPublicWrites"):
+        errors.append(
+            f"scaffold controller {name!r} enables allowPublicWrites (forbidden in gocake-saas)"
+        )
+    missing_opts = sc.get("missingAssociationOptions") or []
+    if missing_opts:
+        errors.append(
+            f"scaffold controller {name!r} writes associations without AssociationOptions: {missing_opts}"
+        )
+    has_assoc_opts = bool(sc.get("hasAssociationOptions"))
+    for assoc in sc.get("associations") or []:
+        if assoc.get("writable") and not has_assoc_opts:
+            alias = assoc.get("alias")
+            errors.append(
+                f"scaffold controller {name!r} marks association {alias!r} writable without AssociationOptions"
+            )
     prefix = (ctrl.get("prefix") or "").strip().lower()
     if prefix == "admin" or prefix.startswith("admin/"):
         continue
     has_scope = bool(sc.get("hasScopeQuery"))
     has_auth = bool(sc.get("hasAuthorize"))
     if not has_scope or not has_auth:
-        name = ctrl.get("name")
         errors.append(
             f"unscoped non-admin scaffold controller {name!r}: "
             f"hasScopeQuery={has_scope}, hasAuthorize={has_auth}"
+        )
+    writes = sc.get("writes") or []
+    writable_actions = sc.get("writableActions") or []
+    if (writes or writable_actions) and not sc.get("hasBeforeMarshal"):
+        errors.append(
+            f"writable non-admin scaffold controller {name!r} is missing BeforeMarshal tenant stamping"
         )
 if errors:
     for err in errors:

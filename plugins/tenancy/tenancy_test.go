@@ -347,7 +347,11 @@ func setupStandaloneTenancyEnv(
 	})
 
 	projectsScaffold := tenancy.Scoped[scopedProject](projects, "workspace_id", nil)
+	projectsScaffold.Writes = scaffold.AllowAllWrites
+	projectsScaffold.FormFields = []string{"name", "category_id"}
 	categoriesScaffold := tenancy.Scoped[scopedCategory](categories, "workspace_id", nil)
+	categoriesScaffold.Writes = scaffold.AllowAllWrites
+	categoriesScaffold.FormFields = []string{"name"}
 
 	factories := controller.NewFactory().SetTemplates(tmpl)
 	plug.RegisterControllers(factories)

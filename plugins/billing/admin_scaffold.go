@@ -71,6 +71,7 @@ func (c *AdminSubscriptionsController) enforceAuthorize(ctx context.Context, ctr
 // *scaffold.Scaffold[Subscription] admin controller protected by authorize.
 func (p *Plugin) NewAdminSubscriptionsController(authorize func(ctx context.Context) error) controller.Controller {
 	s := scaffold.New(p.Subscriptions())
+	s.Writes = 0
 	s.IndexFields = []string{"id", "workspace_id", "provider", "plan_code", "status", "current_period_end", "created_at"}
 	s.ViewFields = []string{"id", "workspace_id", "provider", "provider_customer_id", "provider_subscription_id", "plan_code", "status", "current_period_end", "created_at", "updated_at"}
 

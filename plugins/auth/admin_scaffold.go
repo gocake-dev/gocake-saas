@@ -73,6 +73,7 @@ func (c *AdminUsersController) enforceAuthorize(ctx context.Context, ctrl contro
 // allowing web form modification of is_super_admin/password_hash/email_verified_at).
 func (p *Plugin) NewAdminUsersController(authorize func(ctx context.Context) error) controller.Controller {
 	s := scaffold.New(p.usersTable)
+	s.Writes = scaffold.AllowEdit
 	s.IndexFields = []string{"id", "email", "name", "email_verified_at", "is_super_admin", "created_at"}
 	s.ViewFields = []string{"id", "email", "name", "email_verified_at", "is_super_admin", "created_at", "updated_at"}
 	s.EditFields = []string{"name"}

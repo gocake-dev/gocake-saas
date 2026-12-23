@@ -184,19 +184,45 @@ type testUnscopedController struct {
 
 func validateNonAdminScaffolds(report command.InspectReport) error {
 	for _, ctrl := range report.Controllers {
-		if ctrl.Scaffold == nil {
+		sc := ctrl.Scaffold
+		if sc == nil {
 			continue
+		}
+		if sc.AllowPublicWrites {
+			return fmt.Errorf("scaffold controller %q enables allowPublicWrites (forbidden in gocake-saas)", ctrl.Name)
+		}
+		if len(sc.MissingAssociationOptions) > 0 {
+			return fmt.Errorf(
+				"scaffold controller %q writes associations without AssociationOptions (%v)",
+				ctrl.Name,
+				sc.MissingAssociationOptions,
+			)
+		}
+		for _, assoc := range sc.Associations {
+			if assoc.Writable && !sc.HasAssociationOptions {
+				return fmt.Errorf(
+					"scaffold controller %q marks association %q writable without AssociationOptions",
+					ctrl.Name,
+					assoc.Alias,
+				)
+			}
 		}
 		prefix := strings.ToLower(strings.TrimSpace(ctrl.Prefix))
 		if prefix == "admin" || strings.HasPrefix(prefix, "admin/") {
 			continue
 		}
-		if !ctrl.Scaffold.HasScopeQuery || !ctrl.Scaffold.HasAuthorize {
+		if !sc.HasScopeQuery || !sc.HasAuthorize {
 			return fmt.Errorf(
 				"unscoped non-admin scaffold controller %q (hasScopeQuery=%v, hasAuthorize=%v)",
 				ctrl.Name,
-				ctrl.Scaffold.HasScopeQuery,
-				ctrl.Scaffold.HasAuthorize,
+				sc.HasScopeQuery,
+				sc.HasAuthorize,
+			)
+		}
+		if (len(sc.Writes) > 0 || len(sc.WritableActions) > 0) && !sc.HasBeforeMarshal {
+			return fmt.Errorf(
+				"writable non-admin scaffold controller %q is missing BeforeMarshal tenant stamping",
+				ctrl.Name,
 			)
 		}
 	}
@@ -297,5 +323,55 @@ func TestNonAdminScaffoldsAreTenantScoped(t *testing.T) {
 	failCmd.Stdin = strings.NewReader(string(unscopedRaw))
 	if failOut, err := failCmd.CombinedOutput(); err == nil || !strings.Contains(string(failOut), "UnsafeItems") {
 		t.Fatalf("expected check-boundaries --check-scaffolds to reject UnsafeItems, err=%v out=%s", err, failOut)
+	}
+
+	// 4. Verify allowPublicWrites is rejected everywhere (including Admin scaffolds),
+	//    and writable non-admin scaffolds missing BeforeMarshal are rejected by both gates.
+	publicAdminReport := command.InspectReport{
+		Controllers: controller.NewFactory().
+			Register("Admin/PublicItems", func() controller.Controller {
+				s := scaffold.New(tbl)
+				s.Writes = scaffold.AllowAllWrites
+				s.AllowPublicWrites = true
+				s.FormFields = []string{"title"}
+				return &testUnscopedController{Scaffold: s}
+			}).
+			Inspect(),
+	}
+	if err := validateNonAdminScaffolds(publicAdminReport); err == nil || !strings.Contains(err.Error(), "allowPublicWrites") {
+		t.Fatalf("expected validateNonAdminScaffolds to reject Admin/PublicItems allowPublicWrites, got %v", err)
+	}
+	publicAdminRaw, err := json.Marshal(publicAdminReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubCmd := exec.Command(script, "--check-scaffolds")
+	pubCmd.Stdin = strings.NewReader(string(publicAdminRaw))
+	if pubOut, err := pubCmd.CombinedOutput(); err == nil || !strings.Contains(string(pubOut), "allowPublicWrites") {
+		t.Fatalf("expected check-boundaries --check-scaffolds to reject allowPublicWrites, err=%v out=%s", err, pubOut)
+	}
+
+	noBeforeMarshalReport := command.InspectReport{
+		Controllers: controller.NewFactory().
+			Register("WritableNoStamp", func() controller.Controller {
+				s := tenancy.Scoped(tbl, "workspace_id", nil)
+				s.Writes = scaffold.AllowAllWrites
+				s.FormFields = []string{"title"}
+				s.BeforeMarshal = nil
+				return &testScopedController{Scaffold: s}
+			}).
+			Inspect(),
+	}
+	if err := validateNonAdminScaffolds(noBeforeMarshalReport); err == nil || !strings.Contains(err.Error(), "BeforeMarshal") {
+		t.Fatalf("expected validateNonAdminScaffolds to reject WritableNoStamp missing BeforeMarshal, got %v", err)
+	}
+	noBMRaw, err := json.Marshal(noBeforeMarshalReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bmCmd := exec.Command(script, "--check-scaffolds")
+	bmCmd.Stdin = strings.NewReader(string(noBMRaw))
+	if bmOut, err := bmCmd.CombinedOutput(); err == nil || !strings.Contains(string(bmOut), "BeforeMarshal") {
+		t.Fatalf("expected check-boundaries --check-scaffolds to reject missing BeforeMarshal, err=%v out=%s", err, bmOut)
 	}
 }
