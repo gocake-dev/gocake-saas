@@ -15,8 +15,8 @@ github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/go-sql-driver/mysql v1.11.0 h1:0dFnuu2mR7g+8Smo/rL18y1WnTLgVrHttzSahf20Gb4=
 github.com/go-sql-driver/mysql v1.11.0/go.mod h1:evJsoGjlO/9BFsnfXyjtluDYb3OSGzPNOnUaBl/2Dao=
-github.com/gocake-dev/gocake v0.5.0 h1:EkYendNLpCi0lSrJeXWkIKkBFay0dyBMCg1pCS1lC5Y=
-github.com/gocake-dev/gocake v0.5.0/go.mod h1:ynpKgonVVMVWANkoBeG619muQ2tMKzP1yEf2MAecOSE=
+github.com/gocake-dev/gocake v0.5.1 h1:E9ryx/qDaGnmoaxfkYNc48q/tqeb71NSO9k4bSH+NVA=
+github.com/gocake-dev/gocake v0.5.1/go.mod h1:ynpKgonVVMVWANkoBeG619muQ2tMKzP1yEf2MAecOSE=
 github.com/golang-jwt/jwt/v5 v5.4.0 h1:jJN4zDEjOuLrf58D7fEGYMrWDiGczMt+IavHmCc8lvM=
 github.com/golang-jwt/jwt/v5 v5.4.0/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
 github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqfIsZ0qt9OOGHSWfZQ4zvx+WgWs=

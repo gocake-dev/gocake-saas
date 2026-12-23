@@ -1,6 +1,6 @@
 # gocake-saas
 
-Multi-tenant SaaS starter template & extractable `core.Plugin` ecosystem built on [`github.com/gocake-dev/gocake`](https://github.com/gocake-dev/gocake) (`v0.5.0`) with server-rendered HTML templates + vendored HTMX (zero Node/npm build pipeline, single static Go binary).
+Multi-tenant SaaS starter template & extractable `core.Plugin` ecosystem built on [`github.com/gocake-dev/gocake`](https://github.com/gocake-dev/gocake) (`v0.5.1`) with server-rendered HTML templates + vendored HTMX (zero Node/npm build pipeline, single static Go binary).
 
 ## Topology-First Agent Workflow
 
@@ -11,7 +11,7 @@ Multi-tenant SaaS starter template & extractable `core.Plugin` ecosystem built o
    go run ./cmd/cake inspect --summary
    go run ./cmd/cake routes
    ```
-2. **Consult GoCake v0.5.0 documentation by topic slice (skip `llms-full.txt`)**:
+2. **Consult GoCake v0.5.1 documentation by topic slice (skip `llms-full.txt`)**:
    - Skill: `https://gocake-dev.github.io/gocake/SKILL.md`
    - Index: `https://gocake-dev.github.io/gocake/llms.txt`
    - Topic slices:

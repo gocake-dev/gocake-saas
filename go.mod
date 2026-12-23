@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/go-sql-driver/mysql v1.11.0
-	github.com/gocake-dev/gocake v0.5.0
+	github.com/gocake-dev/gocake v0.5.1
 	github.com/jackc/pgx/v5 v5.13.0
 )
 
